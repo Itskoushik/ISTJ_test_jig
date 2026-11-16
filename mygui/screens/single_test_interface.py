@@ -1,19 +1,131 @@
-import re
+﻿import re
+import traceback
 from dialogs.calibration_popup import CalibrationPopup
-from dialogs.test_completion_dialog import TestCompletionModal
+from dialogs.test_completion_dialog import TestCompletionModal, export_test_report_pdf
 from dialogs.abort_test_dialog import AbortTestConfirmationPopup
 from dialogs.relay_default_dialog import install_default_state_popup
 from dialogs.OperatorInfoPopup import OperatorInfoPopup
 from dialogs.logs_viewer_dialog import LogsViewerDialog
 from threading import Event
 from core.logger import Logger
-from core.paths import RESOURCES_DIR,TEST_LOGS_DIR,SESSION_FILE
+from core.log_rendering import parse_log_line, validate_log_patterns
+from core.paths import RESOURCES_DIR,TEST_LOGS_DIR,SESSION_FILE,PDF_TEST_REPORTS_DIR
+from db.db_paths import TEST_REPORT_OUTPUT_DIR
 from core.stm32_commands import STM32RelayController
-from core.excel_logger import create_model_report,finalize_report,write_excel,has_any_fail_in_report,rename_report
+from core.excel_logger import create_model_report,finalize_report,write_excel,get_report_test_result,rename_report,discard_active_report
 import sys
+from pathlib import Path
 from datetime import datetime as dt
 from core.tuning_workflow import install_tuning_hooks, remove_tuning_hooks
+from core.apx_recovery import remove_apx_recovery_hooks
+from core.relay_hooks import install_relay_hooks, remove_relay_hooks
+from core.inspection_pause import InspectionAwareEvent, InspectionPauseMixin
+from psu.psu_transactions import (
+    run_psu_transaction, get_psu_recovery_lock, run_screen_psu_command,
+)
+from core.worker_coordination import wait_for_worker, acquire_reconnect_lock
+from core.navigation import is_live_widget, navigate_screen
+from core.ui_icons import load_ui_icon, set_labeled_button_icon
+from core.crash_diagnostics import event as crash_event, begin_test_run, end_test_run, track_worker
+
+
+def _worker_diagnostic(screen, message: str):
+    """Write internal worker detail to the terminal, never the Running Logs UI."""
+    print(f"[WORKER] {message}")
+
+
+def _psu_terminal_log(message: str):
+    """Write concise PSU operation status to the terminal only."""
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {message}")
+
+
+def _set_ch3_output_verified(screen, state: str, stage: str, *, configure_if_off=False,
+                             skip_if_already=False) -> bool:
+    """Change CH3 through the published PSU session and verify its output readback."""
+    expected = {"ON": ("1", "ON"), "OFF": ("0", "OFF")}
+    desired = str(state).strip().upper()
+    if desired not in expected:
+        raise ValueError(f"Unsupported CH3 output state: {state!r}")
+
+    def transaction(inst):
+        command = f"OUTP CH3,{desired}"
+        raw_readback = None
+        error = None
+        current = None
+        try:
+            current = str(inst.query("OUTP? CH3")).strip().upper()
+            if current in expected[desired] and skip_if_already:
+                return True, current, command, getattr(inst, "resource_name", "unknown"), "already in requested state"
+            if current not in ("0", "OFF", "1", "ON"):
+                return False, current, command, getattr(inst, "resource_name", "unknown"), "invalid initial readback"
+            if desired == "ON" and current in ("0", "OFF") and configure_if_off:
+                inst.write("SOUR3:VOLT 5.0")
+                inst.write("SOUR3:CURR 1.0")
+            inst.write(command)
+            raw_readback = inst.query("OUTP? CH3")
+            readback = str(raw_readback).strip().upper()
+            verified = readback in expected[desired]
+            if not verified:
+                error_queue = "unavailable"
+                identity = "unknown"
+                try:
+                    error_queue = str(inst.query("SYST:ERR?")).strip()
+                except Exception as queue_exc:
+                    error_queue = f"<query failed: {type(queue_exc).__name__}: {queue_exc}>"
+                try:
+                    identity = str(inst.query("*IDN?")).strip()
+                except Exception as id_exc:
+                    identity = f"<query failed: {type(id_exc).__name__}: {id_exc}>"
+                _worker_diagnostic(
+                    screen,
+                    f"CH3 {desired} readback mismatch stage={stage!r} resource={getattr(inst, 'resource_name', 'unknown')!r} "
+                    f"identity={identity!r} command={command!r} readback={raw_readback!r}; SYST:ERR?={error_queue!r}",
+                )
+            return verified, readback, command, getattr(inst, "resource_name", "unknown"), None if verified else "readback mismatch"
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            try:
+                raw_readback = inst.query("OUTP? CH3")
+            except Exception as read_exc:
+                raw_readback = f"<readback failed: {type(read_exc).__name__}: {read_exc}>"
+            error_queue = "unavailable"
+            try:
+                error_queue = str(inst.query("SYST:ERR?")).strip()
+            except Exception as queue_exc:
+                error_queue = f"<query failed: {type(queue_exc).__name__}: {queue_exc}>"
+            identity = "unknown"
+            try:
+                identity = str(inst.query("*IDN?")).strip()
+            except Exception as id_exc:
+                identity = f"<query failed: {type(id_exc).__name__}: {id_exc}>"
+            _worker_diagnostic(
+                screen,
+                f"CH3 {desired} command failure stage={stage!r} resource={getattr(inst, 'resource_name', 'unknown')!r} "
+                f"identity={identity!r} command={command!r} initial={current!r} readback={raw_readback!r} "
+                f"error={error}; SYST:ERR?={error_queue!r}",
+            )
+            return False, str(raw_readback).strip().upper(), command, getattr(inst, "resource_name", "unknown"), error
+
+    try:
+        verified, readback, command, resource, error = run_psu_transaction(
+            getattr(screen, "psu_owner", None),
+            getattr(screen, "psu_lock", None),
+            getattr(screen, "psu_inst", None),
+            transaction,
+        )
+    except Exception as exc:
+        _worker_diagnostic(screen, f"CH3 {desired} failed during {stage}: command={f'OUTP CH3,{desired}'!r}; "
+                           f"readback=<unavailable>; resource={getattr(getattr(screen, 'psu_inst', None), 'resource_name', 'unknown')!r}; "
+                           f"{type(exc).__name__}: {exc}")
+        return False
+    _worker_diagnostic(
+        screen,
+        f"CH3 {desired} {'verified' if verified else 'NOT verified'} during {stage} "
+        f"(resource={resource!r}; command={command!r}; OUTP? CH3={readback!r}; error={error!r})",
+    )
+    return bool(verified)
 import time
+import threading
 from datetime import datetime
 from PyQt5.QtGui import *
 from PyQt5.QtCore import *
@@ -23,11 +135,12 @@ from PyQt5.QtWidgets import (
     QScrollArea, QSizePolicy, QGridLayout, QFrame, QMessageBox, QApplication
 )
 import pyvisa
-from devices.apx_analyzer import generator_control, set_generator_scale_factor, close_apx
+from devices.apx_analyzer import (
+    generator_control, read_generator_state, get_apx,
+    configure_apx, configure_apx_jb, set_generator_scale_factor, close_apx,
+)
 from threading import Lock
 from psu.psu_threads import VoltageMonitorThread
-from devices.device_listeners import PSUListener, STM32Listener
-from devices.device_types import DeviceType
 from psu.psu_commands import PSUCommands
 from tests import (
     microphone_audio,
@@ -41,7 +154,18 @@ from tests import (
     box_init,
     jb_seq_s
 )
-from core.stm32_commands import RelayStateTracker
+from core.relay_state_tracker import RelayStateTracker
+
+_ST_CH1_RECOVERY_LOG_LOCK = threading.Lock()
+
+
+def _st_ch1_recovery_log(message: str):
+    """Emit one ordered CH1 recovery diagnostic to the terminal only."""
+    line = f"[ST CH1 RECOVERY] {message}"
+    with _ST_CH1_RECOVERY_LOG_LOCK:
+        timestamped = f"[{datetime.now().strftime('%H:%M:%S')}] {line}"
+        print(timestamped, flush=True)
+
 
 class PSUAutomationThread(QThread):
     def __init__(self, screen):
@@ -49,36 +173,386 @@ class PSUAutomationThread(QThread):
         self.screen = screen
 
     def run(self):
-        self.screen.run_psu_automation()
+        _worker_diagnostic(self.screen, "PSU automation worker started")
+        try:
+            self.screen.run_psu_automation()
+        finally:
+            _worker_diagnostic(self.screen, "PSU automation worker finished")
 
 
 class InitializationThread(QThread):
+    failed = pyqtSignal(str)
+
     def __init__(self, screen):
         super().__init__()
         self.screen = screen
 
     def run(self):
-        self.screen.run_initialization()
+        _worker_diagnostic(self.screen, "Initialization worker started")
+        try:
+            self.screen.run_initialization()
+        except Exception as exc:
+            details = traceback.format_exc()
+            _worker_diagnostic(self.screen, f"Initialization worker failed: {details}")
+            if "TEST_ABORTED_BY_USER" not in str(exc) and not self.screen.abort_event.is_set():
+                self.failed.emit(f"{type(exc).__name__}: {exc}")
+        finally:
+            _worker_diagnostic(self.screen, "Initialization worker finished")
+
+
+class StartupPreparationThread(QThread):
+    """Perform discovery and readiness checks without blocking the GUI."""
+    prepared = pyqtSignal(bool, str)
+
+    def __init__(self, screen):
+        super().__init__()
+        self.screen = screen
+
+    def run(self):
+        _worker_diagnostic(self.screen, "Startup preparation worker started")
+        try:
+            ok, message = self.screen._prepare_startup_hardware()
+        except Exception as exc:
+            _worker_diagnostic(self.screen, traceback.format_exc())
+            ok, message = False, f"Startup preparation failed: {type(exc).__name__}: {exc}"
+        _worker_diagnostic(self.screen, f"Startup preparation worker finished: success={ok}")
+        self.prepared.emit(ok, message)
+
 
 class AbortWorkerThread(QThread):
     abort_done = pyqtSignal()          # must NOT shadow QThread.finished
 
-    def __init__(self, screen, reset_relays: bool):
+    def __init__(self, screen, reset_relays: bool, user_abort_sequence=False,
+                 preserve_report=False):
         super().__init__()
         self.screen = screen
         self.reset_relays = reset_relays
+        self.user_abort_sequence = user_abort_sequence
+        self.preserve_report = preserve_report
+        self.error = None
 
     def run(self):
         try:
-            self.screen.abort_test_internal(self.reset_relays)
+            self.screen.abort_test_internal(
+                self.reset_relays, user_abort_sequence=self.user_abort_sequence,
+                preserve_report=self.preserve_report,
+            )
+        except Exception as exc:
+            self.error = str(exc)
+            _worker_diagnostic(self.screen, f"Abort cleanup failed: {type(exc).__name__}: {exc}")
         finally:
             self.abort_done.emit()
+
+
+class DisconnectCleanupThread(QThread):
+    finished_result = pyqtSignal(bool, str)
+
+    def __init__(self, screen, all_channels=False):
+        super().__init__()
+        self.screen = screen
+        self.all_channels = all_channels
+        self.quiescence_failed = False
+
+    def run(self):
+        screen = self.screen
+        try:
+            completion = getattr(screen, "_completion_cleanup_thread", None)
+            completion_was_running = completion is not None and completion.isRunning()
+            if completion_was_running:
+                wait_for_worker(completion, "completion cleanup before disconnect")
+            init = getattr(screen, "init_thread", None)
+            wait_for_worker(init, "initialization worker before disconnect")
+            psu = getattr(screen, "psu_thread", None)
+            wait_for_worker(psu, "test worker before disconnect")
+            screen.stop_voltage_monitoring(wait_for_exit=True)
+            reconnect_lock = getattr(screen, "_reconnect_lock", None)
+            acquire_reconnect_lock(reconnect_lock, "PSU reconnect before disconnect")
+            if not completion_was_running and getattr(screen, "test_running", False):
+                screen.abort_test_internal(reset_relays=False)
+            if self.all_channels:
+                shutdown = screen._safe_shutdown_all_psu_channels(context="disconnect")
+                ok = bool(shutdown)
+                error = getattr(shutdown, "diagnostic", "")
+            else:
+                ok = screen._safe_shutdown_test_channels(context="device disconnect")
+                error = "PSU shutdown could not be verified"
+            self.finished_result.emit(bool(ok), "" if ok else (error or "PSU shutdown could not be verified"))
+        except Exception as exc:
+            self.quiescence_failed = isinstance(exc, TimeoutError)
+            _worker_diagnostic(screen, traceback.format_exc())
+            detail = str(exc) if self.quiescence_failed else "Disconnect cleanup failed. See terminal diagnostics."
+            self.finished_result.emit(False, detail)
+
+
+class AbortWaitThread(QThread):
+    """Wait off the GUI thread until the active test workers have unwound."""
+    workers_stopped = pyqtSignal(bool, str)
+
+    def __init__(self, screen):
+        super().__init__()
+        self.screen = screen
+        self.result = (False, "Abort coordinator did not finish.")
+        self.finished.connect(self._emit_result)
+
+    def _emit_result(self):
+        self.workers_stopped.emit(*self.result)
+
+    def run(self):
+        try:
+            self._run_coordinator()
+        except TimeoutError as exc:
+            _worker_diagnostic(self.screen, f"Abort cleanup remains pending: {exc}")
+            try:
+                from devices.apx_analyzer import report_apx_call_unresponsive
+                worker = (getattr(self.screen, "psu_thread", None)
+                          or getattr(self.screen, "init_thread", None))
+                report_apx_call_unresponsive(
+                    self.screen, type(worker).__name__ if worker is not None else "unknown",
+                )
+            except Exception as diagnostic_exc:
+                _worker_diagnostic(
+                    self.screen,
+                    f"Could not inspect active APx call during abort wait: {diagnostic_exc}",
+                )
+            self.result = (False, str(exc))
+        except Exception as exc:
+            _worker_diagnostic(self.screen, f"Abort coordinator failed: {type(exc).__name__}: {exc}")
+            self.result = (False, str(exc))
+
+    def _run_coordinator(self):
+        disconnect = getattr(self.screen, "_disconnect_cleanup_thread", None)
+        if disconnect is not None and disconnect is not QThread.currentThread() and disconnect.isRunning():
+            wait_for_worker(disconnect, "disconnect cleanup")
+        completion = getattr(self.screen, "_completion_cleanup_thread", None)
+        if completion is not None and completion is not QThread.currentThread() and completion.isRunning():
+            wait_for_worker(completion, "normal completion cleanup")
+        # Initialization may still be about to create the PSU worker. Wait for
+        # it first, then read the final worker reference to avoid missing it.
+        worker = getattr(self.screen, "init_thread", None)
+        if worker is not None and worker is not QThread.currentThread() and worker.isRunning():
+            wait_for_worker(worker, "initialization worker")
+        worker = getattr(self.screen, "psu_thread", None)
+        if worker is not None and worker is not QThread.currentThread() and worker.isRunning():
+            wait_for_worker(worker, "test worker")
+        try:
+            self.screen.stop_voltage_monitoring(wait_for_exit=True)
+        except Exception as exc:
+            self.result = (False, f"Could not stop voltage monitoring: {exc}")
+            return
+        reconnect_lock = getattr(self.screen, "_reconnect_lock", None)
+        # Do not clean up hardware while a reconnect daemon can issue VISA commands.
+        acquire_reconnect_lock(reconnect_lock, "PSU reconnect")
+        self.result = (True, "")
+
+
+class CompletionCleanupThread(QThread):
+    """Wait for test workers, then shut down CH1/CH2 and reset relays off-GUI."""
+    cleanup_done = pyqtSignal(bool, str)
+
+    def __init__(self, screen):
+        super().__init__()
+        self.screen = screen
+        self.result = None
+
+    def run(self):
+        screen = self.screen
+        try:
+            for worker in (screen.init_thread, screen.psu_thread):
+                wait_for_worker(worker, "test worker before completion cleanup")
+            screen.stop_voltage_monitoring(wait_for_exit=True)
+            reconnect_lock = getattr(screen, "_reconnect_lock", None)
+            acquire_reconnect_lock(reconnect_lock, "PSU reconnect before completion cleanup")
+            psu_ok = screen._abort_shutdown_psu_ch1_ch2(
+                "normal test completion", command_off=True, verify_output=False
+            )
+            apx_ok = _turn_off_apx_generator_for_cleanup(screen, "normal test completion")
+            relay_ok = False
+            if psu_ok and apx_ok:
+                abort_event = getattr(screen, "abort_event", None)
+                abort_active = bool(
+                    getattr(screen, "_abort_request_in_progress", False)
+                    or (abort_event is not None and abort_event.is_set())
+                )
+                if (getattr(screen, "_jbox_final_relay_reset_verified", False)
+                        and not abort_active):
+                    relay_ok = True
+                    _worker_diagnostic(
+                        screen,
+                        "Completion relay reset skipped: final Junction Box connector reset was verified.",
+                    )
+                else:
+                    relay_ok = _reset_relays_with_diagnostics(screen, "normal test completion")
+            else:
+                screen.log_signal.emit(
+                    "ERROR: Relay reset skipped because PSU CH1/CH2 OFF command write or APx "
+                    "generator OFF failed; remaining cleanup will continue, but relay reset "
+                    "preconditions failed",
+                    True,
+                )
+            _worker_diagnostic(screen, "Remaining PSU finalization started")
+            try:
+                screen.unfreeze_psu_front_panel()
+                screen.psu_send_command("*CLS")
+                screen.psu_send_command("SYST:LOC")
+                _worker_diagnostic(screen, "Remaining PSU finalization completed")
+            except Exception as exc:
+                _worker_diagnostic(screen, f"PSU finalization failed: {type(exc).__name__}: {exc}")
+            if not psu_ok or not apx_ok or not relay_ok:
+                self.result = (False, "PSU CH1/CH2 OFF command, APx generator OFF, or relay reset failed")
+            else:
+                self.result = (True, "")
+        except Exception as exc:
+            _worker_diagnostic(screen, traceback.format_exc())
+            self.result = (False, "Completion cleanup failed. See terminal diagnostics.")
+        finally:
+            if self.result is None:
+                self.result = (False, "Completion cleanup ended without a result")
+            self.cleanup_done.emit(*self.result)
+
+
+def _reset_relays_with_diagnostics(screen, stage: str) -> bool:
+    """Run the default-state sweep and report its controller acknowledgement."""
+    _worker_diagnostic(screen, f"Relay reset starting default-state sweep ({stage})")
+    abort_event = getattr(screen, "abort_event", None)
+    abort_was_set = abort_event is not None and abort_event.is_set()
+    if abort_was_set:
+        _worker_diagnostic(screen, "Test workers stopped; allowing final relay sweep despite abort")
+        abort_event.clear()
+    try:
+        result = STM32RelayController.send_with_retry(
+            STM32RelayController.set_default_states
+        )
+    except Exception as exc:
+        _worker_diagnostic(screen, f"Relay reset failed during {stage}; {type(exc).__name__}: {exc}; acknowledgements NOT verified")
+        return False
+    finally:
+        if abort_was_set:
+            abort_event.set()
+
+    verified = result is True
+    _worker_diagnostic(screen,
+        f"Relay reset {'successful' if verified else 'failed'} during {stage}; "
+        f"send_with_retry={result!r}; acknowledgements {'verified' if verified else 'NOT verified'}"
+        f"{'' if verified else '; detail: ' + getattr(STM32RelayController, '_last_default_state_error', 'unknown relay error')}")
+    if not verified:
+        screen.log_signal.emit(f"Relay reset failed during {stage}.", True)
+    return verified
+
+
+def _turn_off_apx_generator_for_cleanup(screen, stage: str) -> bool:
+    """Send APx generator OFF on the existing session and verify its state."""
+    try:
+        if get_apx() is None:
+            raise RuntimeError("APx session is unavailable")
+        generation = getattr(screen, "_test_generation", 0)
+        if "abort" in str(stage).lower():
+            _worker_diagnostic(screen, f"[ABORT] event=APX_CLEANUP_STARTED generation={generation}")
+        command_result = generator_control(screen, state="off")
+        if command_result is not True:
+            raise RuntimeError(f"APx generator OFF command was not accepted: {command_result!r}")
+        verify_off = "abort" in str(stage).lower()
+        readback = read_generator_state() if verify_off else "not requested by existing stage policy"
+        ok = (readback is False) if verify_off else True
+        _worker_diagnostic(screen,
+            f"APx generator OFF {'verified' if ok else 'NOT verified'} ({stage}; "
+            f"command_return={command_result!r}; readback={readback!r})")
+        if ok and "abort" in str(stage).lower():
+            _worker_diagnostic(screen, f"[ABORT] event=APX_GENERATOR_OFF_VERIFIED generation={generation}")
+        if not ok:
+            screen.log_signal.emit("APx generator OFF could not be verified.", True)
+        return ok
+    except Exception as exc:
+        _worker_diagnostic(screen, f"APx generator OFF raised {type(exc).__name__}: {exc} ({stage})")
+        screen.log_signal.emit("APx generator OFF command failed.", True)
+        return False
+
+
+class ExitFinalizeThread(QThread):
+    finished_result = pyqtSignal(str, bool, str)
+
+    def __init__(self, screen, action):
+        super().__init__()
+        self.screen = screen
+        self.action = action
+        self.result = (action, False, "Exit finalizer did not finish.")
+
+    def run(self):
+        try:
+            if not self.screen._safe_shutdown_test_channels(
+                    context=f"{self.action} final verification"):
+                self.result = (self.action, False, "PSU CH1/CH2 shutdown could not be verified.")
+                self.finished_result.emit(*self.result)
+                return
+            if self.action == "close":
+                app = QApplication.instance()
+                if app is not None and hasattr(app, "_trigger_psu_shutdown"):
+                    app._trigger_psu_shutdown(existing_psu=self.screen.psu_inst)
+                else:
+                    close_apx()
+            else:
+                if self.screen.psu_inst:
+                    with self.screen.psu_lock:
+                        self.screen.psu_inst.close()
+                    self.screen.psu_inst = None
+                if getattr(self.screen, "osc_conn", None):
+                    self.screen.osc_conn.close_instrument_only()
+                    self.screen.osc_conn = None
+                # The ResourceManager is shared process-wide; release this
+                # screen's reference without closing the manager itself.
+                self.screen.rm = None
+                if STM32RelayController._active_screen is self.screen:
+                    STM32RelayController._active_screen = None
+            self.result = (self.action, True, "")
+            self.finished_result.emit(*self.result)
+        except Exception as exc:
+            _worker_diagnostic(self.screen, traceback.format_exc())
+            self.result = (self.action, False, "Exit cleanup failed. See terminal diagnostics.")
+            self.finished_result.emit(*self.result)
+
+
+class AbortReportThread(QThread):
+    report_done = pyqtSignal(object, object)
+
+    def __init__(self, screen, model_short, is_jbox, serial):
+        super().__init__()
+        self.screen = screen
+        self.model_short = model_short
+        self.is_jbox = is_jbox
+        self.serial = serial
+
+    def run(self):
+        try:
+            pdf_path = self.screen._save_aborted_report(
+                self.model_short, self.is_jbox, self.serial,
+            )
+            self.report_done.emit(pdf_path, None)
+        except Exception as exc:
+            self.report_done.emit(None, str(exc))
 # ============================================================================
 # SCREEN 4: Single TEST SCREEN (MODIFIED HEADER WITH BACK BUTTON)
 # ============================================================================
 _ORPHAN_THREADS = []   # a QThread that refuses to stop is parked here, never destroyed while running
 
-class SingleTestScreen(QMainWindow):
+
+def _navigate_back_after_terminal_abort(screen):
+    """Navigate away while the existing abort cleanup keeps running."""
+    if getattr(screen, "_terminal_back_navigation_emitted", False):
+        return
+    screen._terminal_back_navigation_emitted = True
+    screen._back_navigation_after_abort = False
+    previous_screen = getattr(screen, "previous_screen", None)
+    app = QApplication.instance()
+    if is_live_widget(previous_screen):
+        screen.return_to_test_selection.emit()
+        if (getattr(app, "current_screen", None) is screen
+                or not previous_screen.isVisible()):
+            navigate_screen(screen, previous_screen)
+    else:
+        show_selection = getattr(app, "show_test_selection", None)
+        if callable(show_selection):
+            show_selection(source_screen=screen)
+
+class SingleTestScreen(InspectionPauseMixin, QMainWindow):
     """
     Main test execution screen with PSU automation, configuration management,
     and live voltage/current monitoring.
@@ -95,6 +569,11 @@ class SingleTestScreen(QMainWindow):
     _trigger_queue_signal = pyqtSignal()
     ui_reset_after_abort_signal = pyqtSignal()
     voltage_label_refresh_signal = pyqtSignal()
+    _psu_disconnect_toast_signal = pyqtSignal()
+    _psu_reconnect_failed_signal = pyqtSignal()
+    _dbra_popup_request_signal = pyqtSignal(str, str, object, object)
+    _inspection_ready_signal = pyqtSignal()
+    _dmm_abort_requested_signal = pyqtSignal()
 
     TEST_PRE_STEPS = {
     "microphone_audio": lambda self: None,
@@ -141,7 +620,6 @@ class SingleTestScreen(QMainWindow):
 
     def pre_step_mic_limiter_run(self):
         self.log_signal.emit("disconnecting NORMS PHONES Connector (J15) and connecting STBY PHONES Connector (J16)", False)
-        QApplication.processEvents()   # 🔑 FORCE UI UPDATE
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j15_off):
             self.log_signal.emit("NORMS PHONES Connector J15 successfully disconnected", False)
@@ -155,13 +633,9 @@ class SingleTestScreen(QMainWindow):
             
         else:
             self.log_signal.emit("ERROR: Failed to disconnect NORMS PHONES Connector J15 or STBY PHONES Connector J16", True)
-            
-
-        QApplication.processEvents()
         time.sleep(2)
         self.check_abort()
         self.log_signal.emit("Turning Switch (S24) to OFF", False)
-        QApplication.processEvents()   # 🔑 FORCE UI UPDATE
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_s24_off):
             self.log_signal.emit("S24 successfully turned OFF", False)
@@ -169,14 +643,10 @@ class SingleTestScreen(QMainWindow):
             
         else:
             self.log_signal.emit("ERROR: Failed to turn OFF S24", True)
-            
-
-        QApplication.processEvents()
         time.sleep(2)
         self.check_abort()
         
         self.log_signal.emit("Turning Switch (S25) to ON", False)
-        QApplication.processEvents()   # 🔑 FORCE UI UPDATE
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_s25_on):
             self.log_signal.emit("S25 successfully turned ON", False)
@@ -184,14 +654,10 @@ class SingleTestScreen(QMainWindow):
             
         else:
             self.log_signal.emit("ERROR: Failed to turn ON S25", True)
-            
-
-        QApplication.processEvents()
         time.sleep(2)
         self.check_abort()
         
         self.log_signal.emit("connecting Audio analyser input to STATION BOX PH Connector (J29)", False)
-        QApplication.processEvents()   # 🔑 FORCE UI UPDATE
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j29_on):
             self.log_signal.emit("J29 successfully connected", False)
@@ -199,16 +665,12 @@ class SingleTestScreen(QMainWindow):
             
         else:
             self.log_signal.emit("ERROR: Failed to connect Audio analyser input to STATION BOX PH Connector J29", True)
-            
-
-        QApplication.processEvents()
         time.sleep(2)
         self.check_abort()
         
     def pre_step_vos_delay_run_norm(self):
         
         self.log_signal.emit("connecting Audio analyser input to STATION BOX PH Connector (J29)", False)
-        QApplication.processEvents()   # 🔑 FORCE UI UPDATE
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j29_on):
             self.log_signal.emit("J29 successfully connected", False)
@@ -223,7 +685,6 @@ class SingleTestScreen(QMainWindow):
     def pre_step_voltage_measurement_run_norm(self):
         
         self.log_signal.emit("connecting Audio analyser input to STATION BOX PH Connector (J29)", False)
-        QApplication.processEvents()   # 🔑 FORCE UI UPDATE
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j29_on):
             self.log_signal.emit("J29 successfully connected", False)
@@ -231,15 +692,11 @@ class SingleTestScreen(QMainWindow):
             
         else:
             self.log_signal.emit("ERROR: Failed to connect Audio analyser input to STATION BOX PH Connector J29", True)
-            
-
-        QApplication.processEvents()
         time.sleep(2)
         self.check_abort()
     def pre_step_voltage_measurement_run_stby(self):
         
         self.log_signal.emit("connecting Audio analyser input to STATION BOX PH Connector (J29)", False)
-        QApplication.processEvents()   # 🔑 FORCE UI UPDATE
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j29_on):
             self.log_signal.emit("J29 successfully connected", False)
@@ -247,16 +704,12 @@ class SingleTestScreen(QMainWindow):
             
         else:
             self.log_signal.emit("ERROR: Failed to connect Audio analyser input to STATION BOX PH Connector J29", True)
-            
-
-        QApplication.processEvents()
         time.sleep(2)
         self.check_abort()
             
     def pre_step_resistance_measurement_run_norm(self):
         
         self.log_signal.emit("connecting Audio analyser input to STATION BOX PH Connector (J29)", False)
-        QApplication.processEvents()   # 🔑 FORCE UI UPDATE
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j29_on):
             self.log_signal.emit("J29 successfully connected", False)
@@ -264,16 +717,12 @@ class SingleTestScreen(QMainWindow):
             
         else:
             self.log_signal.emit("ERROR: Failed to connect Audio analyser input to STATION BOX PH Connector J29", True)
-            
-
-        QApplication.processEvents()
         time.sleep(2)
         self.check_abort()
         
     def pre_step_resistance_measurement_run_stby(self):
         
         self.log_signal.emit("connecting Audio analyser input to STATION BOX PH Connector (J29)", False)
-        QApplication.processEvents()   # 🔑 FORCE UI UPDATE
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j29_on):
             self.log_signal.emit("J29 successfully connected", False)
@@ -281,16 +730,12 @@ class SingleTestScreen(QMainWindow):
             
         else:
             self.log_signal.emit("ERROR: Failed to connect Audio analyser input to STATION BOX PH Connector J29", True)
-            
-
-        QApplication.processEvents()
         time.sleep(2)
         self.check_abort()
                     
     def pre_step_transient_run(self):
         
         self.log_signal.emit("connecting Audio analyser input to STATION BOX PH Connector (J29)", False)
-        QApplication.processEvents()   # 🔑 FORCE UI UPDATE
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j29_on):
             self.log_signal.emit("J29 successfully connected", False)
@@ -298,16 +743,12 @@ class SingleTestScreen(QMainWindow):
             
         else:
             self.log_signal.emit("ERROR: Failed to connect Audio analyser input to STATION BOX PH Connector J29", True)
-            
-
-        QApplication.processEvents()
         time.sleep(2)
         self.check_abort()
         
     def pre_step_lighting_test_run_norm(self):
         
         self.log_signal.emit("connecting Audio analyser input to STATION BOX PH Connector (J29)", False)
-        QApplication.processEvents()   # 🔑 FORCE UI UPDATE
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j29_on):
             self.log_signal.emit("J29 successfully connected", False)
@@ -315,16 +756,12 @@ class SingleTestScreen(QMainWindow):
             
         else:
             self.log_signal.emit("ERROR: Failed to connect Audio analyser input to STATION BOX PH Connector J29", True)
-            
-
-        QApplication.processEvents()
         time.sleep(2)
         self.check_abort()
                 
     def pre_step_lighting_test_run_stby(self):
         
         self.log_signal.emit("connecting Audio analyser input to STATION BOX PH Connector (J29)", False)
-        QApplication.processEvents()   # 🔑 FORCE UI UPDATE
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j29_on):
             self.log_signal.emit("J29 successfully connected", False)
@@ -332,17 +769,22 @@ class SingleTestScreen(QMainWindow):
             
         else:
             self.log_signal.emit("ERROR: Failed to connect Audio analyser input to STATION BOX PH Connector J29", True)
-            
-
-        QApplication.processEvents()
         time.sleep(2)
         self.check_abort()
 
     
-    def __init__(self, selected_tests=None,previous_screen=None, entry_mode="station",selected_connectors=None):
+    def __init__(self, selected_tests=None,previous_screen=None, entry_mode="station",selected_connectors=None,
+                 psu_owner=None, instrument_registry=None):
         super().__init__()
+        crash_event("SCREEN_CREATED", screen=self, screen_kind="SingleTestScreen",
+                    mode=entry_mode, registry=instrument_registry, owner=psu_owner)
+        self.destroyed.connect(lambda _obj=None, name="SingleTestScreen", sid=hex(id(self)):
+                               crash_event("SCREEN_DESTROYED", screen_kind=name, screen_id=sid))
+        validate_log_patterns()
+        self._init_inspection_pause()
         self.selected_tests = list(selected_tests) if selected_tests else []
         self.selected_connectors = selected_connectors or ["J103","J104","J105","J106","J107"]
+        self._jbox_final_relay_reset_verified = False
         print("Selected tests:", self.selected_tests)
         self.previous_screen = previous_screen
         self.entry_mode = entry_mode
@@ -355,6 +797,10 @@ class SingleTestScreen(QMainWindow):
         self._trigger_queue_signal.connect(self._process_popup_queue)
         self.ui_reset_after_abort_signal.connect(self._reset_ui_after_abort)
         self.voltage_label_refresh_signal.connect(self._update_voltage_label_gui)
+        self._psu_disconnect_toast_signal.connect(self._show_psu_disconnect_toast)
+        self._psu_reconnect_failed_signal.connect(self._show_psu_failed_dialog)
+        self._dbra_popup_request_signal.connect(self._show_dbra_monitor_popup)
+        self._dmm_abort_requested_signal.connect(self.abort_test)
         
         # ================= SESSION READ =================
         try:
@@ -369,23 +815,37 @@ class SingleTestScreen(QMainWindow):
             self.session_name = "Unknown"
             self.session_id = "Unknown"
             self.session_role = "Unknown"
-        self.psu_lock = Lock()
+        self.psu_owner = psu_owner
+        self.instrument_registry = instrument_registry or getattr(previous_screen, "instrument_registry", None)
+        self.psu_lock = getattr(psu_owner, "psu_lock", None) or Lock()
         self.voltage_monitor_thread = None
         self.voltage_stop_event = Event()
         self._psu_shutdown_lock = Lock()
         self._psu_shutdown_in_progress = False
         self._reconnect_generation = 0
 
-        self.operator_event = Event()
+        self.operator_event = InspectionAwareEvent(self._inspection_checkpoint_from_wait)
         self._reconnect_event = Event()
         self._psu_ready_event = Event()
         self._psu_ready_event.set()
+        self._relay_ready_event = Event()
+        self._relay_ready_event.set()
+        self._relay_recovery_pending_current_command = False
+        self._relay_recovery_resume_pending = False
+        self._relay_recovery_snapshot_required = False
+        self._ch1_output_enabled = False
+        self._ch1_intent_version = 0
+        self._pending_ch1_restore_after_relay = False
+        self._pending_ch1_intent_version = None
+        self._psu_reconnect_thread = None
+        self._psu_reconnect_start_lock = Lock()
+        self._reconnect_deadline = None
         self._abort_pending_event = Event()     # NEW
         self._abort_pending_event.set()         # NEW — set = not paused
         self._awaiting_reconnect_ack = False
-        self.device_listeners = []
         self.overall_test_passed = True
         self.logs_history = [] # To store (timestamp, message, is_error)
+        self._abort_ui_logs_cleared = False
         self._disconnect_in_progress = False
         self._disconnect_done = False
         self._psu_error_handled = False
@@ -407,6 +867,8 @@ class SingleTestScreen(QMainWindow):
         self.completion_signal.connect(self.show_test_completion) 
         self.logger = Logger(TEST_LOGS_DIR / f"test_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
         self.test_running = False
+        self._test_lifecycle_active = False
+        self._test_generation = 0
         self.voltage_value = 0.0
         self.current_value = 0.0
         self.config_locked = False
@@ -416,8 +878,9 @@ class SingleTestScreen(QMainWindow):
         self.current_channel = None
         self.voltage_monitor_thread = None
         
-        self.psu_inst = None
-        self.rm = pyvisa.ResourceManager()
+        self.psu_inst = getattr(psu_owner, "psu_inst", None)
+        self.rm = (getattr(psu_owner, "resource_managers", {}).get("psu")
+                   if psu_owner is not None else pyvisa.ResourceManager())
         self.osc_conn = None
         self.channel_ocp_limits = {}
         self._ocp_tripped_channels = set()
@@ -477,9 +940,7 @@ class SingleTestScreen(QMainWindow):
         self.back_btn.setFont(QFont("Arial", 9, QFont.Bold))
         self.back_btn.setIconSize(QSize(18, 18))
         self.back_btn.setFocusPolicy(Qt.NoFocus)
-        back_icon = QPixmap(str(RESOURCES_DIR / "backarr.png"))
-        self.back_btn.setIcon(QIcon(back_icon))
-        self.back_btn.setText("Back ")
+        set_labeled_button_icon(self.back_btn, "back.svg", "Back")
         self.back_btn.setStyleSheet("""
             QPushButton {
                 background-color: #fbc02d;
@@ -844,6 +1305,9 @@ class SingleTestScreen(QMainWindow):
         lock_btn_layout.addStretch()
 
         self.lock_btn = QPushButton("Lock On")
+        self.lock_btn.setIcon(load_ui_icon("unlock.svg"))
+        self.lock_btn.setProperty("uiIconAsset", "unlock.svg")
+        self.lock_btn.setIconSize(QSize(18, 18))
         self.lock_btn.setFixedSize(200, 40)
         self.lock_btn.setFont(QFont("Arial", 10, QFont.Bold))
         self.lock_btn.setFocusPolicy(Qt.NoFocus)
@@ -853,6 +1317,7 @@ class SingleTestScreen(QMainWindow):
                 color: #ffffff;
                 border: none;
                 border-radius: 4px;
+                padding: 8px 12px;
                 font-weight: bold;
                 letter-spacing: 0.3px;
             }
@@ -877,7 +1342,8 @@ class SingleTestScreen(QMainWindow):
         action_layout.setContentsMargins(0, 0, 0, 0)
         action_layout.setSpacing(12)
 
-        self.start_btn = QPushButton("▶ Start Test")
+        self.start_btn = QPushButton("Start Test")
+        set_labeled_button_icon(self.start_btn, "start.svg", "Start Test")
         self.start_btn.setMinimumHeight(44)
         self.start_btn.setFont(QFont("Arial", 10, QFont.Bold))
         self.start_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -892,7 +1358,7 @@ class SingleTestScreen(QMainWindow):
                 color: white;
                 border: none;
                 border-radius: 4px;
-                padding: 10px 16px;
+                padding: 8px 12px;
                 font-weight: bold;
             }
             QPushButton:hover {
@@ -905,23 +1371,20 @@ class SingleTestScreen(QMainWindow):
         self.start_btn.clicked.connect(self.start_test)
         action_layout.addWidget(self.start_btn)
 
-        abort_btn = QPushButton("◯ Abort Test")
-        abort_btn.setMinimumHeight(44)
-        abort_btn.setFont(QFont("Arial", 10, QFont.Bold))
-        abort_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        abort_btn.setIconSize(QSize(18, 18))
-        abort_btn.setFocusPolicy(Qt.NoFocus)
-        abort_icon = QPixmap(str(RESOURCES_DIR / "abort.png"))
-        if not abort_icon.isNull():
-            abort_btn.setIcon(QIcon(abort_icon))
-        abort_btn.setText("◯ Abort Test")
-        abort_btn.setStyleSheet("""
+        self.abort_btn = QPushButton("Abort Test")
+        self.abort_btn.setMinimumHeight(44)
+        self.abort_btn.setFont(QFont("Arial", 10, QFont.Bold))
+        self.abort_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.abort_btn.setIconSize(QSize(18, 18))
+        self.abort_btn.setFocusPolicy(Qt.NoFocus)
+        set_labeled_button_icon(self.abort_btn, "abort.svg", "Abort Test")
+        self.abort_btn.setStyleSheet("""
             QPushButton {
                 background-color: #d32f2f;
                 color: white;
                 border: none;
                 border-radius: 4px;
-                padding: 10px 16px;
+                padding: 8px 12px;
                 font-weight: bold;
             }
             QPushButton:hover {
@@ -931,10 +1394,11 @@ class SingleTestScreen(QMainWindow):
                 background-color: #a71a1a;
             }
         """)
-        abort_btn.clicked.connect(self.abort_test)
-        action_layout.addWidget(abort_btn)
+        self.abort_btn.clicked.connect(self.abort_test)
+        action_layout.addWidget(self.abort_btn)
 
-        graphs_btn = QPushButton("📊 Graphs")
+        graphs_btn = QPushButton("Graphs")
+        set_labeled_button_icon(graphs_btn, "graphs.svg", "Graphs")
         graphs_btn.setMinimumHeight(44)
         graphs_btn.setFont(QFont("Arial", 10, QFont.Bold))
         graphs_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -946,7 +1410,7 @@ class SingleTestScreen(QMainWindow):
                 color: white;
                 border: none;
                 border-radius: 4px;
-                padding: 10px 16px;
+                padding: 8px 12px;
                 font-weight: bold;
             }
             QPushButton:hover {
@@ -959,7 +1423,8 @@ class SingleTestScreen(QMainWindow):
         graphs_btn.clicked.connect(self.open_graphs_window)
         action_layout.addWidget(graphs_btn)
 
-        view_logs_btn = QPushButton("📋 View Logs")
+        view_logs_btn = QPushButton("View Logs")
+        set_labeled_button_icon(view_logs_btn, "logs.svg", "View Logs")
         view_logs_btn.setMinimumHeight(44)
         view_logs_btn.setFont(QFont("Arial", 10, QFont.Bold))
         view_logs_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -970,7 +1435,7 @@ class SingleTestScreen(QMainWindow):
                 color: white;
                 border: none;
                 border-radius: 4px;
-                padding: 10px 16px;
+                padding: 8px 12px;
                 font-weight: bold;
             }
             QPushButton:hover {
@@ -982,6 +1447,13 @@ class SingleTestScreen(QMainWindow):
         """)
         action_layout.addWidget(view_logs_btn)
         view_logs_btn.clicked.connect(self.open_logs_window)
+        for toolbar_button in (self.start_btn, self.abort_btn, graphs_btn, view_logs_btn):
+            toolbar_button.setFixedHeight(44)
+            toolbar_button.setMinimumWidth(0)
+            toolbar_button.setIconSize(QSize(18, 18))
+            toolbar_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        for index in range(action_layout.count()):
+            action_layout.setStretch(index, 1)
         scroll_layout.addLayout(action_layout)
 
         # ==========================================================
@@ -996,8 +1468,8 @@ class SingleTestScreen(QMainWindow):
             }
         """)
         logs_container_layout = QVBoxLayout(logs_container_frame)
-        logs_container_layout.setContentsMargins(20, 16, 20, 16)
-        logs_container_layout.setSpacing(12)
+        logs_container_layout.setContentsMargins(16, 14, 16, 14)
+        logs_container_layout.setSpacing(8)
 
         logs_title = QLabel("Running Logs:")
         logs_title.setFont(QFont("Arial", 10, QFont.Bold))
@@ -1040,16 +1512,7 @@ class SingleTestScreen(QMainWindow):
         self.apply_entry_mode()
         
     def open_graphs_window(self):
-        """
-        Show a non-blocking graph window that plots all numeric test readings
-        from logs_history (voltage, resistance, APX).  The window auto-refreshes
-        every 2 s so live results appear while the test is still running.
-        """
-        from dialogs.graphs_dialog import GraphsDialog
-    
-        # Keep a reference so it isn't garbage-collected immediately
-        self._graphs_window = GraphsDialog(self, logs_history=self.logs_history)
-        self._graphs_window.show()
+        self.request_inspection("graphs")
 
     def is_junction_box_mode(self) -> bool:
         station = self.alhx_combo.currentText().strip().upper()
@@ -1091,29 +1554,8 @@ class SingleTestScreen(QMainWindow):
             except Exception:
                 pass
     def open_logs_window(self):
-        """
-        Show detailed logs popup (exact red/green as running logs)
-        + PDF export.
-        """
-        try:
-            # ✅ pass structured logs (timestamp, message, error)
-            logs_data = getattr(self, "logs_history", [])
+        self.request_log_inspection()
 
-            # fallback if empty
-            if not logs_data:
-                logs_data = [(datetime.now().strftime("%H:%M:%S"), self.log_text.toPlainText(), False)]
-
-            dlg = LogsViewerDialog(self, logs_data=logs_data)
-            dlg.exec_()
-
-        except Exception as e:
-            QMessageBox.warning(self, "Logs Error", f"Failed to open logs window:\n{e}")
-
-
-
-    # ========================================================================
-    # CONTROL PANEL VALIDATION
-    # ========================================================================
     def validate_control_panel(self) -> bool:
         """
         Validate all required fields in the control panel before test start.
@@ -1180,33 +1622,41 @@ class SingleTestScreen(QMainWindow):
         self.voltage_monitor_thread = VoltageMonitorThread(
         psu_send_command=self.psu_send_command,
         stop_event=self.voltage_stop_event,
-        channel=self.current_channel or 1      # ← add this
+        channel=self.current_channel or 1,
+        psu_transaction=self._psu_transaction,
     )
+        track_worker(self.voltage_monitor_thread, label="SingleTestVoltageMonitor", screen=self,
+                     registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
         self.voltage_monitor_thread.voltage_signal.connect(self.on_voltage_update)
         self.voltage_monitor_thread.start()
-        self.log_signal.emit("Live voltage monitoring STARTED", False)
+        print("[WORKER] Voltage monitor started")
 
 
 
 
     # AFTER (fixed — wait for thread to actually finish before releasing):
-    def stop_voltage_monitoring(self):
+    def stop_voltage_monitoring(self, wait_for_exit=False):
         t = self.voltage_monitor_thread
-        self.voltage_monitor_thread = None
-
         self.voltage_stop_event.set()
 
         if t is not None:
             t.stop()
-            if not t.wait(2000):
+            stopped = t.wait(30000) if wait_for_exit else t.wait(2000)
+            if not stopped:
+                if wait_for_exit:
+                    raise TimeoutError("Voltage monitor did not stop within 30000 ms; PSU cleanup was not started")
                 _ORPHAN_THREADS.append(t)
+            else:
+                self.voltage_monitor_thread = None
+        else:
+            self.voltage_monitor_thread = None
 
         # Reset readings to zero once monitoring stops
         self.voltage_value = 0.0
         self.current_value = 0.0
         self.update_voltage_label()
 
-        self.log_signal.emit("Live voltage monitoring STOPPED", False)
+        print("[WORKER] Voltage monitor stopped")
     
     
     def register_test_result(self, result: str):
@@ -1302,357 +1752,418 @@ class SingleTestScreen(QMainWindow):
     from psu.psu_helpers import find_psu
 
   
+    def _psu_transaction(self, operation):
+        """Run related PSU I/O under the ConnectionWorker's shared lock."""
+        owner = getattr(self, "psu_owner", None)
+        return run_psu_transaction(
+            owner, getattr(self, "psu_lock", None), getattr(self, "psu_inst", None),
+            operation, on_session=lambda inst: setattr(self, "psu_inst", inst),
+        )
+
+    def _ensure_psu_channel_off(self, channel: int, *, intentional: bool = True) -> bool:
+        """Read, turn OFF if needed, then verify using the active recovery path."""
+        if channel == 1 and intentional:
+            SingleTestScreen._mark_ch1_intentionally_off(self)
+        state = str(self.psu_send_command(f":OUTP? CH{channel}")).strip().upper()
+        if state in ("0", "OFF"):
+            return True
+        if state not in ("1", "ON"):
+            return False
+        self.psu_send_command(f":OUTP CH{channel},OFF")
+        # run_screen_psu_command reconciles the state before writing and
+        # verifies the OFF readback before returning.
+        return True
+
     def psu_send_command(self, command: str, _retries: int = 3, critical: bool = True) -> str:
-        # ── Block directly on the event (no race with _reconnect_in_progress flag) ──
-        if not self._psu_ready_event.is_set():
-            self._psu_ready_event.wait(timeout=300)
-            if not self._psu_ready_event.is_set() or self.abort_event.is_set():
-                return ""
-        if getattr(self, "_psu_error_handled", False):
-            return ""
-        if getattr(self, "_disconnect_in_progress", False):
-            return ""
+        return run_screen_psu_command(
+            self, command, retries=_retries, critical=critical,
+        )
+
+    def _start_psu_reconnect_once(self, max_attempts=10, delay=5.0):
         if self.abort_event.is_set():
-            return ""
-        if not self.psu_inst:
-            return ""
+            return None
+        with self._psu_reconnect_start_lock:
+            current = self._psu_reconnect_thread
+            if current is not None and current.is_alive():
+                return current
+            if self._reconnect_in_progress:
+                return current
+            self._psu_error_handled = True
+            self._psu_ready_event.clear()
+            worker = threading.Thread(
+                target=self._background_reconnect,
+                kwargs={"max_attempts": max_attempts, "delay": delay},
+                daemon=True, name="SingleTest-PSU-reconnect",
+            )
+            self._psu_reconnect_thread = worker
+            track_worker(worker, label="SingleTestPSUReconnect", screen=self,
+                         registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
+            worker.start()
+            return worker
 
-        for attempt in range(1, _retries + 1):
-            try:
-                with self.psu_lock:
-                    if "?" in command:
-                        return self.psu_inst.query(command).strip()
-                    else:
-                        self.psu_inst.write(command)
-                        return ""
-            except Exception as exc:
-                exc_str = str(exc).lower()
-                print(f"[PSU] I/O error (attempt {attempt}/{_retries}): {exc}")
+    def _inspect_authoritative_psu_for_relay_recovery(self):
+        if self.abort_event.is_set():
+            return False, None
+        def inspect(inst):
+            identity = str(inst.query("*IDN?")).strip()
+            if "DP832" not in identity.upper():
+                raise RuntimeError(f"PSU identity is not DP832: {identity!r}")
+            state = str(inst.query(":OUTP? CH3")).strip().upper()
+            if state in ("1", "ON"):
+                return True, "ON"
+            if state in ("0", "OFF"):
+                return True, "OFF"
+            raise RuntimeError(f"Invalid CH3 state: {state!r}")
+        try:
+            return self._psu_transaction(inspect)
+        except Exception as exc:
+            _worker_diagnostic(self, f"PSU session invalid during relay recovery: {exc}")
+            return False, None
 
-                # ── Soft SCPI / command errors: log and skip, do NOT reconnect ──
-                _soft_errors = (
-                    "incorrect", "invalid", "undefined header",
-                    "syntax error", "query interrupted", "query unterminated",
-                    "command error", "execution error", "otp", "ocp", "ovp",
+    def _sync_istj_once(self, recover_connection=False):
+        if self.abort_event.is_set():
+            return "ABORTED"
+        try:
+            if recover_connection:
+                result = STM32RelayController.recover_and_sync_once(
+                    screen=self, abort_event=self.abort_event,
                 )
-                if any(token in exc_str for token in _soft_errors):
-                    print(f"[PSU] Soft SCPI error — skipping reconnect: {exc}")
-                    return ""
+            else:
+                ok = STM32RelayController.sync()
+                result = ("SYNC_CONFIRMED" if ok else
+                          "ALREADY_SYNCED" if getattr(STM32RelayController, "_last_sync_rx_empty", False)
+                          else "CONTROLLER_UNAVAILABLE")
+        except Exception as exc:
+            _worker_diagnostic(self, f"ISTJ sync failed: {type(exc).__name__}: {exc}")
+            return "ABORTED" if self.abort_event.is_set() else "CONTROLLER_UNAVAILABLE"
+        if self.abort_event.is_set():
+            return "ABORTED"
+        return result if result in ("SYNC_CONFIRMED", "ALREADY_SYNCED") else "CONTROLLER_UNAVAILABLE"
 
-                if attempt < _retries:
-                    time.sleep(0.3)
-                    continue
+    def _enable_ch3_and_sync_istj(self):
+        if self.abort_event.is_set():
+            return "ABORTED"
+        try:
+            def ensure_ch3(inst):
+                if self.abort_event.is_set():
+                    raise RuntimeError("Abort requested")
+                state = str(inst.query(":OUTP? CH3")).strip().upper()
+                if state in ("1", "ON"):
+                    return
+                if state not in ("0", "OFF"):
+                    raise RuntimeError(f"Invalid CH3 state: {state!r}")
+                inst.write("SOUR3:VOLT 5.0")
+                inst.write("SOUR3:CURR 1.0")
+                inst.write("SOUR3:CURR:PROT:CLE")
+                inst.write(":OUTP CH3,ON")
+                if self.abort_event.is_set():
+                    raise RuntimeError("Abort requested")
+                verified = str(inst.query(":OUTP? CH3")).strip().upper()
+                if verified not in ("1", "ON"):
+                    raise RuntimeError(f"CH3 ON not verified ({verified!r})")
+            self._psu_transaction(ensure_ch3)
+        except Exception as exc:
+            _worker_diagnostic(self, f"CH3 recovery failed: {exc}")
+            return "ABORTED" if self.abort_event.is_set() else "CH3_FAILED"
+        return self._sync_istj_once()
 
-                # ── Non-critical callers (the voltage-monitor poll) never escalate —
-                # a single slow/failed background reading is not proof the PSU is gone.
-                if not critical:
-                    print(f"[PSU] Non-critical command failed after retries — skipping reconnect: {exc}")
-                    return ""
+    def _recover_istj_sync_before_popup(self, initial_status):
+        good = ("SYNC_CONFIRMED", "ALREADY_SYNCED")
+        status = initial_status
+        if status in good or status == "ABORTED":
+            return status
+        if status != "CONTROLLER_UNAVAILABLE":
+            return status
+        status = self._sync_istj_once(recover_connection=True)
+        while status not in good:
+            if self.abort_event.is_set():
+                return "ABORTED"
+            choice = STM32RelayController._handle_relay_command_failure()
+            if self.abort_event.is_set():
+                return "ABORTED"
+            if choice == "abort":
+                self._abort_source = "Relay Communication popup Abort"
+                self.abort_event.set()
+                return "ABORTED"
+            if choice == "retry":
+                status = self._sync_istj_once(recover_connection=True)
+            else:
+                time.sleep(0.2)
+        return status
 
-                # ── Only trigger reconnect for genuine transport-level failures ──
-                _hard_errors = (
-                    "visaioerror", "resource not found", "timeout",
-                    "not connected", "unable to connect", "no listeners",
-                    "vi_error", "access denied", "object reference",
-                )
-                if not any(token in exc_str for token in _hard_errors):
-                    print(f"[PSU] Non-transport error after retries — skipping reconnect: {exc}")
-                    return ""
+    def _recover_relay_failure(self, relay_name):
+        if self.abort_event.is_set():
+            return "abort"
+        valid, ch3 = self._inspect_authoritative_psu_for_relay_recovery()
+        if self.abort_event.is_set():
+            return "abort"
+        if valid and ch3 == "ON":
+            status = self._sync_istj_once()
+            if status == "CONTROLLER_UNAVAILABLE":
+                status = self._recover_istj_sync_before_popup(status)
+            if self.abort_event.is_set() or status == "ABORTED":
+                return "abort"
+            if status not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+                return "prompt"
+            self._relay_recovery_resume_pending = True
+            return "retry"
+        self._relay_recovery_snapshot_required = True
+        if not valid:
+            self._start_psu_reconnect_once(max_attempts=5, delay=1.0)
+            deadline = time.monotonic() + 300
+            while not self._psu_ready_event.wait(0.1):
+                if self.abort_event.is_set() or time.monotonic() >= deadline:
+                    return "abort"
+            return "retry" if self._relay_recovery_pending_current_command else "abort"
+        status = self._enable_ch3_and_sync_istj()
+        if status == "CONTROLLER_UNAVAILABLE":
+            status = self._recover_istj_sync_before_popup(status)
+        if self.abort_event.is_set() or status == "ABORTED":
+            return "abort"
+        if status not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+            return "prompt"
+        return self._complete_relay_snapshot_recovery(relay_name, status)
 
-                if getattr(self, "_reconnect_in_progress", False):
-                    return ""
-                self._psu_error_handled = True
-                import threading
-                threading.Thread(
-                    target=self._background_reconnect,
-                    daemon=True,
-                    name="PSU-reconnect"
-                ).start()
-                return ""
-        return ""
-    
+    def _recover_istj_after_retry(self, relay_name):
+        if self.abort_event.is_set():
+            return "abort"
+        status = self._sync_istj_once(recover_connection=True)
+        if status not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+            return "abort" if self.abort_event.is_set() else "failed"
+        if self._relay_recovery_snapshot_required:
+            return self._complete_relay_snapshot_recovery(relay_name, status)
+        self._relay_recovery_resume_pending = True
+        return "retry"
+
+    def _complete_relay_snapshot_recovery(self, relay_name, readiness, started=None):
+        if self.abort_event.is_set() or readiness not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+            return "abort" if self.abort_event.is_set() else "prompt"
+        if not self._restore_relays_after_confirmed_sync(readiness):
+            return "prompt"
+        if self.abort_event.is_set():
+            return "abort"
+        saved_ch1 = getattr(self, "_ch1_output_enabled", None)
+        saved_version = getattr(self, "_ch1_intent_version", None)
+        state_label = "UNKNOWN" if saved_ch1 is None else ("ON" if saved_ch1 else "OFF")
+        _st_ch1_recovery_log(f"Saved CH1 state: {state_label}")
+        _st_ch1_recovery_log(f"Saved intention version: {saved_version}")
+        self._pending_ch1_restore_after_relay = saved_ch1
+        self._pending_ch1_intent_version = saved_version
+        self._relay_recovery_pending_current_command = True
+        self._relay_recovery_resume_pending = True
+        return "retry"
+
+    def _restore_relays_after_confirmed_sync(self, readiness):
+        if self.abort_event.is_set() or readiness not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+            return False
+        for attempt in range(3):
+            if self.abort_event.is_set():
+                return False
+            if RelayStateTracker.restore_all(self, readiness_confirmed=True):
+                return True
+            if attempt < 2:
+                time.sleep(1)
+        return False
+
+    def _finish_recovered_relay_operation(self):
+        if not self._relay_recovery_pending_current_command:
+            return True
+        self._relay_recovery_pending_current_command = False
+        restore = self._pending_ch1_restore_after_relay
+        saved_version = self._pending_ch1_intent_version
+        saved_state = "UNKNOWN" if restore is None else ("ON" if restore else "OFF")
+        current_version = getattr(self, "_ch1_intent_version", None)
+        abort_requested = self.abort_event.is_set()
+        def ch1_log(message):
+            _st_ch1_recovery_log(message)
+        ch1_log(f"Restoration stage entered; saved CH1 state: {saved_state}")
+        ch1_log(f"Saved intention version: {saved_version}")
+        ch1_log(f"Current intention version: {current_version}")
+        ch1_log(f"Abort requested: {str(abort_requested).lower()}")
+        self._pending_ch1_restore_after_relay = False
+        self._pending_ch1_intent_version = None
+        self._relay_recovery_snapshot_required = False
+        if abort_requested:
+            ch1_log("Decision: ABORT; CH1 ON prevented")
+            ch1_log("Restoration failed/aborted")
+            return False
+        if saved_version is not None and saved_version != current_version:
+            restore = False
+            ch1_log("Decision: LEAVE_OFF; newer intentional CH1 OFF changed the version")
+        elif restore is None:
+            ch1_log("Decision: LEAVE_OFF; saved CH1 state is UNKNOWN, so ON is not safe")
+            ch1_log("Restoration failed: CH1 state was unknown at interruption")
+            self._skip_relay_reset_on_abort = True
+            self.abort_event.set()
+            return False
+        elif not restore:
+            ch1_log("Decision: LEAVE_OFF; CH1 was OFF at interruption")
+        if not restore:
+            reason = (
+                "newer intentional OFF" if saved_version is not None and saved_version != current_version
+                else "saved CH1 state was OFF"
+            )
+            ch1_log(f"CH1 ON skipped: {reason}")
+            ch1_log("Restoration completed; CH1 remains OFF")
+            _worker_diagnostic(self, "[SINGLE TEST] Recovery completed; resuming interrupted operation")
+            return True
+        ch1_log("Decision: RESTORE_ON")
+        try:
+            def restore_ch1(inst):
+                if self.abort_event.is_set():
+                    raise RuntimeError("Abort requested before CH1 restoration")
+                ch1_log("CH1 ON command started")
+                inst.write("SOUR1:VOLT 28.0")
+                inst.write("SOUR1:CURR 2.6")
+                inst.write("SOUR1:CURR:PROT:CLE")
+                inst.write(":OUTP CH1,ON")
+                ch1_log("CH1 ON command completed")
+                if self.abort_event.is_set():
+                    raise RuntimeError("Abort requested during CH1 restoration")
+                state = str(inst.query(":OUTP? CH1")).strip().upper()
+                ch1_log(f"CH1 readback: {'ON' if state in ('1', 'ON') else 'OFF' if state in ('0', 'OFF') else 'UNKNOWN'} ({state})")
+                if state not in ("1", "ON"):
+                    raise RuntimeError(f"CH1 ON not verified ({state!r})")
+            self._psu_transaction(restore_ch1)
+            self._ch1_output_enabled = True
+            ch1_log("Restoration completed and verified")
+            _worker_diagnostic(self, "[SINGLE TEST] Recovery completed; resuming interrupted operation")
+            return True
+        except Exception as exc:
+            ch1_log(f"Restoration failed: {type(exc).__name__}: {exc}")
+            self._skip_relay_reset_on_abort = True
+            self.abort_event.set()
+            return False
+
     def _background_reconnect(self, max_attempts: int = 10, delay: float = 5.0):
-        lock = getattr(self, "_reconnect_lock", None)
-        if lock is None:
-            return
-        acquired = lock.acquire(blocking=False)
-        if not acquired:
-            print("[PSU RECONNECT] Already in progress — skipping")
+        gate = get_psu_recovery_lock(getattr(self, "psu_owner", None), getattr(self, "psu_lock", None))
+        gate.acquire()
+        try:
+            return self._background_reconnect_exclusive(max_attempts, delay)
+        finally:
+            gate.release()
+
+    def _background_reconnect_exclusive(self, max_attempts: int = 10, delay: float = 5.0):
+        lock = self._reconnect_lock
+        if not lock.acquire(blocking=False):
             return
         self._reconnect_in_progress = True
-        self._psu_ready_event.clear()   # ← PAUSE test thread immediately
-        my_generation = self._reconnect_generation
+        self._psu_ready_event.clear()
+        generation = self._reconnect_generation
+        self._reconnect_deadline = time.monotonic() + 300
+        ch1_was_on = getattr(self, "_ch1_output_enabled", None)
+        ch1_version = self._ch1_intent_version
+        _st_ch1_recovery_log(
+            f"Saved CH1 state: {'UNKNOWN' if ch1_was_on is None else 'ON' if ch1_was_on else 'OFF'}",
+        )
+        _st_ch1_recovery_log(f"Saved intention version: {ch1_version}")
         try:
             self.voltage_stop_event.set()
-            t = self.voltage_monitor_thread
+            monitor_thread = self.voltage_monitor_thread
             self.voltage_monitor_thread = None
-            if t is not None:
-                t.stop()
-                from PyQt5.QtCore import QThread
-                if t is not QThread.currentThread():
-                    t.wait(3000)
-
-            for listener in getattr(self, "device_listeners", []):
-                try:
-                    listener.stop()
-                except Exception:
-                    pass
-            self.device_listeners = []
-
-            saved_psu_resource = None
+            if monitor_thread is not None:
+                monitor_thread.stop()
+                if monitor_thread is not QThread.currentThread():
+                    monitor_thread.wait(3000)
+            saved_resource = getattr(self.psu_inst, "resource_name", None)
             try:
-                if self.psu_inst:
-                    saved_psu_resource = self.psu_inst.resource_name
-            except Exception:
-                pass
-            try:
-                if self.psu_inst:
-                    self.psu_inst.close()
-            except Exception:
-                pass
+                if self.psu_inst is not None:
+                    if self.psu_owner is not None:
+                        publish = getattr(self.psu_owner, "publish_psu_session", None)
+                        if callable(publish):
+                            publish(None, "Single Test replacing stale PSU session")
+                    with self.psu_lock:
+                        self.psu_inst.close()
+            except Exception as exc:
+                _worker_diagnostic(self, f"Stale PSU close failed (continuing reconnect): {exc}")
             self.psu_inst = None
-            # Do NOT close self.rm here — it may be the same underlying VISA
-            # session the oscilloscope's ResourceManager shares on this backend.
-            # Closing it here has been observed to silently kill osc_conn's live
-            # session, causing a false oscilloscope disconnect right after a PSU
-            # reconnect. self.rm stays open and gets reused for the reconnect.
-
-            # AFTER (fixed - toast only, no log until after operator OK):
-            saved_channel = getattr(self, "current_channel", 1) or 1
-            QTimer.singleShot(0, lambda: self._show_psu_disconnect_toast())   # silent toast only
-
-            # ── Queue "PSU disconnected - check cable" popup ──
-            # Waits behind any currently showing APX popup automatically
-            self._awaiting_reconnect_ack = True
-            self._reconnect_event.clear()
-
-            self._queue_popup(
-                "⚠ PSU Disconnected",
-                "The PSU connection has been lost.\n\n"
-                "Please ensure:\n"
-                "  • PSU USB cable is firmly connected\n"
-                "  • PSU power switch is ON\n"
-                "  • All power cables are seated properly\n\n"
-                "Click OK when PSU is connected and ready — "
-                "the system will then attempt to reconnect automatically.",
-                None,
-                "ok",
-                None,
-                callback=lambda result, popup: self._reconnect_event.set()
+            self._psu_disconnect_toast_signal.emit()
+            failure_reason = getattr(
+                self, "_last_psu_transport_error", "The Rigol DP832 session stopped responding."
             )
-
-            self._reconnect_event.wait()
-            self._awaiting_reconnect_ack = False
-            self.log_signal.emit("🔌 Operator confirmed PSU ready — attempting reconnect...", False)
-
-            import pyvisa as _pyvisa
-            if self.rm is None:
-                self.rm = _pyvisa.ResourceManager()
-
-            for attempt in range(1, max_attempts + 1):
-                if self.abort_event.is_set():
+            attempt = 0
+            while True:
+                if self._reconnect_should_abort(generation):
                     return
-                print(f"[PSU RECONNECT] Attempt {attempt}/{max_attempts}...")
+                attempt += 1
+                retry_choice = {"retry": False}
+                self._reconnect_event.clear()
+                self._queue_popup(
+                    "PSU Disconnected",
+                    "The Rigol DP832 is not responding.\n\n"
+                    "Automatic recovery was unsuccessful. Check that the PSU is powered ON, "
+                    "the USB cable is secure at both ends, and Windows recognizes its USBTMC connection.\n\n"
+                    "Retry Connection: Run the existing PSU recovery.\n"
+                    "Abort Test / Close: Stop the test.",
+                    None, "retry_abort", None,
+                    callback=lambda result, popup: (
+                        retry_choice.__setitem__("retry", result == 1),
+                        self._reconnect_event.set(),
+                    ),
+                )
+                if not self._wait_for_reconnect_ack():
+                    return
+                if not retry_choice["retry"]:
+                    self.abort_event.set()
+                    return
                 time.sleep(delay)
                 try:
                     from psu.psu_helpers import find_psu_specific
-                    new_inst = None
-                    if saved_psu_resource:
-                        new_inst = find_psu_specific(saved_psu_resource, rm=self)
-                    if not new_inst:
-                        new_inst = self.find_psu()   # fallback: full scan
-                    if not new_inst:
+                    handle = find_psu_specific(saved_resource, rm=self) if saved_resource else None
+                    if handle is None:
+                        handle = self.find_psu()
+                    if handle is None:
+                        failure_reason = "No Rigol DP832 was found at the saved address or targeted discovery candidates."
                         continue
-                    self.psu_inst = new_inst
-
-                    # ── Shutdown/abort may have started while we were discovering the
-                    #    PSU (find_psu + the 3s retry delay is a real window). Re-check
-                    #    immediately before restoring anything — do not trust the check
-                    #    at the top of the loop, it is stale by now.
-                    if self._reconnect_should_abort(my_generation):
-                        self.log_signal.emit(
-                            "[PSU RECONNECT] Abort/close active - refusing to restore outputs", True
-                        )
-                        self._safe_shutdown_all_psu_channels(context="reconnect aborted")
+                    self._adopt_psu_session(handle)
+                    self._safe_set_remote()
+                    if self.abort_event.is_set():
                         return
-
-                    self._safe_set_remote();                       time.sleep(0.2)
-
-                    # ── Step 1: turn OFF CH1 and CH3 first ──
-                    with self.psu_lock:
-                        self.psu_inst.write("SYST:LOCK ON");       time.sleep(0.1)
-
-                        self.psu_inst.write("INST:NSEL 1");        time.sleep(0.1)
-                        self.psu_inst.write("OUTP OFF");           time.sleep(0.1)
-
-                        self.psu_inst.write("INST:NSEL 3");        time.sleep(0.1)
-                        self.psu_inst.write("OUTP OFF");           time.sleep(0.1)
-
-                    time.sleep(0.2)
-
-                    # ── Re-check immediately before turning outputs back ON —
-                    #    abort/disconnect can land in the gap between the OFF
-                    #    step above and the ON step below.
-                    if self._reconnect_should_abort(my_generation):
-                        self.log_signal.emit(
-                            "[PSU RECONNECT] Abort/close active - refusing to restore outputs", True
-                        )
-                        self._safe_shutdown_all_psu_channels(context="reconnect aborted mid-restore")
+                    # Keep CH3 energized; only CH1 is temporarily made safe.
+                    def ensure_recovered_ch1_off(inst):
+                        state = str(inst.query(":OUTP? CH1")).strip().upper()
+                        if state in ("0", "OFF"):
+                            return True
+                        if state not in ("1", "ON"):
+                            return False
+                        inst.write(":OUTP CH1,OFF")
+                        return str(inst.query(":OUTP? CH1")).strip().upper() in ("0", "OFF")
+                    if not self._psu_transaction(ensure_recovered_ch1_off):
+                        raise RuntimeError("CH1 OFF could not be verified before ISTJ recovery")
+                    self._ch1_output_enabled = False
+                    readiness = self._enable_ch3_and_sync_istj()
+                    readiness = self._recover_istj_sync_before_popup(readiness)
+                    if readiness not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+                        if self.abort_event.is_set():
+                            return
+                        continue
+                    if self.abort_event.is_set():
                         return
-
-                    # ── Step 2: clear any latched OCP trip, then turn CH1 and CH3
-                    # back ON. OUTP ON after a latched OCP trip is a silent no-op
-                    # on the DP8xx — the write succeeds but the channel stays dark,
-                    # which is exactly what let this fail silently before. CH1 runs
-                    # 28V/2.6A with only a 0.2A OCP margin, so the OFF→ON inrush can
-                    # trip it; CH3 at 5V/1.0A draws negligible inrush, which is why
-                    # only CH3 was reliably coming back. CURR:PROT:CLE clears the
-                    # latched trip WITHOUT disabling OCP — protection stays armed
-                    # throughout. OUTP? afterward confirms the channel is actually
-                    # live rather than trusting the write. ──
-                    ch1_ok = False
-                    ch3_ok = False
-                    with self.psu_lock:
-                        try:
-                            self.psu_inst.write("INST:NSEL 1");         time.sleep(0.1)
-                            self.psu_inst.write("SOUR1:VOLT 28.0")
-                            self.psu_inst.write("SOUR1:CURR 2.6")
-                            self.psu_inst.write("SOUR1:CURR:PROT:CLE"); time.sleep(0.1)
-                            self.psu_inst.write("OUTP ON");             time.sleep(0.2)
-                            state1 = self.psu_inst.query("OUTP?").strip()
-                            ch1_ok = state1 in ("1", "ON")
-
-                            self.psu_inst.write("INST:NSEL 3");         time.sleep(0.1)
-                            self.psu_inst.write("SOUR3:VOLT 5.0")
-                            self.psu_inst.write("SOUR3:CURR 1.0")
-                            self.psu_inst.write("SOUR3:CURR:PROT:CLE"); time.sleep(0.1)
-                            self.psu_inst.write("OUTP ON");             time.sleep(0.2)
-                            state3 = self.psu_inst.query("OUTP?").strip()
-                            ch3_ok = state3 in ("1", "ON")
-
-                            # ── Return SCPI context to whichever channel was active at disconnect ──
-                            self.psu_inst.write(f"INST:NSEL {saved_channel}"); time.sleep(0.1)
-                        except Exception as e:
-                            self.log_signal.emit(f"⚠ PSU restore write failed: {e}", True)
-
-                    if not ch1_ok or not ch3_ok:
-                        failed = ", ".join(c for c, ok in (("Ch1", ch1_ok), ("Ch3", ch3_ok)) if not ok)
-                        self.log_signal.emit(
-                            f"⛔ PSU output restore failed for {failed} "
-                            f"(OUTP? did not confirm ON — OCP/OVP trip may still be latched)", True
-                        )
-                        self._safe_shutdown_all_psu_channels(context="reconnect blocked at CH1/CH3")
-                        return
-                    
-                    # ── Sync ISTJ CONTROLLER NOW — while PSU is stable and powered ──
-                    # Give it real time to re-enumerate on USB after the PSU
-                    # power-cycle, instead of a single quick 3x0.3s retry.
-                    try:
-                        readiness = STM32RelayController.wait_until_ready(
-                            max_attempts=10, delay=1.0, screen=self
-                        )
-                    except Exception as sync_err:
-                        self.log_signal.emit(f"⚠ ISTJ CONTROLLER sync error: {sync_err}", True)
-                        readiness = "CONTROLLER_UNAVAILABLE"
-
-                    if readiness == "CONTROLLER_UNAVAILABLE":
-                        self._safe_shutdown_all_psu_channels(context="reconnect - ISTJ unavailable")
-                        self._awaiting_reconnect_ack = True
-                        self._reconnect_event.clear()
-                        self._queue_popup(
-                            "❌ ISTJ CONTROLLER Unavailable",
-                            "The relay controller could not be reached after PSU reconnect.\n\n"
-                            "Check the USB cable and controller power, then click OK to retry.",
-                            None, "ok", None,
-                            callback=lambda result, popup: self._reconnect_event.set()
-                        )
-                        self._reconnect_event.wait()
-                        self._awaiting_reconnect_ack = False
-                        continue   # go back to the top of the `for attempt in range(1, max_attempts+1)` PSU loop
-
-                    # ── Allow logs through again before showing popup ──
+                    if not self._restore_relays_after_confirmed_sync(readiness):
+                        continue
+                    self._pending_ch1_restore_after_relay = ch1_was_on
+                    self._pending_ch1_intent_version = ch1_version
+                    self._relay_recovery_pending_current_command = True
+                    self._relay_recovery_resume_pending = True
+                    self._relay_recovery_snapshot_required = False
                     self._psu_error_handled = False
-
-                    # ── Queue "PSU reconnected - confirm stable" popup ──
-                    self._awaiting_reconnect_ack = True
-                    self._reconnect_event.clear()
-
-                    self._queue_popup(
-                        "⚠ PSU Reconnected",
-                        "PSU was disconnected and has been reconnected.\n\n"
-                        "Click OK to restore relay states and resume the test.",
-                        None,
-                        "ok",
-                        None,
-                        callback=lambda result, popup: self._reconnect_event.set()
-                    )
-
-                    self._reconnect_event.wait()
-                    self._awaiting_reconnect_ack = False
-
-                    self.log_signal.emit("🔁 Restoring relay states after PSU reconnect…", False)
-
-                    relay_ok = False
-                    MAX_RESTORE_ROUNDS = 3
-                    for round_num in range(1, MAX_RESTORE_ROUNDS + 1):
-                        relay_ok = RelayStateTracker.restore_all(screen=self)
-                        if relay_ok:
-                            break
-                        if round_num < MAX_RESTORE_ROUNDS:
-                            time.sleep(1.0)
-
-                    if not relay_ok:
-                        failed = ", ".join(g.upper() for g in RelayStateTracker.last_restore_failures) or "unknown"
-                        self.log_signal.emit(
-                            f"❌ Relay restoration failed after {MAX_RESTORE_ROUNDS} attempts. "
-                            f"Failed relay(s): {failed}. Test remains paused.",
-                            True,
-                        )
-                        self._awaiting_reconnect_ack = True
-                        self._reconnect_event.clear()
-                        self._queue_popup(
-                            "❌ Relay Restoration Failed",
-                            f"Could not confirm relay states after PSU reconnect.\n\n"
-                            f"Failed relay(s): {failed}\n\n"
-                            "Check the relay/USB cable, then click OK to retry, "
-                            "or use Abort Test to stop safely.",
-                            None, "ok", None,
-                            callback=lambda result, popup: self._reconnect_event.set()
-                        )
-                        self._reconnect_event.wait()
-                        self._awaiting_reconnect_ack = False
-                        # Deliberately do NOT set _psu_ready_event here — the test stays
-                        # paused with a known-bad relay state rather than resuming blind.
-                        return
-
-                    # ── Restart voltage monitoring ──
                     self.voltage_stop_event.clear()
-                    self.start_voltage_monitoring()
-                    ...
-                    self._psu_ready_event.set()        # only reached on confirmed restore
-                    self.log_signal.emit("▶ PSU reconnected — test resuming.", False)
+                    self._psu_ready_event.set()
                     return
-
                 except Exception as exc:
-                    print(f"[PSU RECONNECT] Attempt {attempt} failed: {exc}")
+                    failure_reason = f"{type(exc).__name__}: {exc}"
+                    _worker_diagnostic(self, f"Single Test PSU reconnect attempt {attempt}/{max_attempts} failed: {failure_reason}")
                     self.log_signal.emit(
-                        f"🔁 PSU reconnect attempt {attempt}/{max_attempts} failed: {exc}", True
+                        f"PSU recovery attempt {attempt} failed. Technical details are in the terminal log.",
+                        True,
                     )
-
-            # All attempts failed
-            print("[PSU RECONNECT] ✗ All attempts failed — aborting test")
-            self.log_signal.emit(
-                "❌ PSU reconnect: all rediscovery attempts failed — see attempt log above.", True
-            )
-            self.log_signal.emit("❌ PSU reconnect failed — test aborted.", True)
-            self._disconnect_in_progress = True
-            self.abort_event.set()
-            self.voltage_stop_event.set()
-            QTimer.singleShot(0, self._show_psu_failed_dialog)
-
         finally:
             self._reconnect_in_progress = False
+            self._reconnect_deadline = None
+            if self.abort_event.is_set():
+                self._psu_ready_event.set()
             lock.release()
+
     def _show_psu_disconnect_toast(self):
         """Non-blocking top-right toast when PSU disconnects."""
 
@@ -1732,10 +2243,46 @@ class SingleTestScreen(QMainWindow):
             return
         self._disconnect_done = True
         self.abort_event.set()
+        cancel_inspection = getattr(self, "_cancel_inspection_pause", None)
+        if cancel_inspection:
+            cancel_inspection()
         self.voltage_stop_event.set()
         print("[SAFE DISCONNECT] Test aborted due to unrecoverable PSU error")
         
     def _queue_popup(self, title, message, image_path, buttons, timer_seconds, callback=None):
+        device_popup = any(token in str(title).lower() for token in (
+            "psu disconnected", "dmm connection lost", "oscilloscope connection required",
+        ))
+        if "oscilloscope connection required" in str(title).lower() and buttons == "ok":
+            buttons = "retry_abort"
+            reason = getattr(self, "_last_osc_transport_error", None)
+            message = (
+                "The Tektronix TBS1072C is not responding. Verify that it is powered ON, "
+                "the USB cable is secure at both the scope and PC, and the scope is detected by the computer.\n\n"
+                f"Recovery failure reason: {reason or 'Oscilloscope transport/session validation failed.'}\n\n"
+                "Retry Connection runs the existing scope recovery. Abort Test / Close stops the test."
+            )
+        elif "dmm connection lost" in str(title).lower():
+            reason = getattr(self, "_last_dmm_transport_error", None)
+            if reason and reason not in message:
+                message = f"{message}\n\nRecovery failure reason: {reason}"
+        elif "psu disconnected" in str(title).lower():
+            if buttons == "ok":
+                buttons = "retry_abort"
+            message = (
+                "Automatic recovery was unsuccessful. Check that the PSU is powered ON, "
+                "the USB cable is secure at both ends, and Windows recognizes its USBTMC connection.\n\n"
+                "Retry Connection runs the existing PSU recovery. Abort Test / Close stops the test."
+            )
+        if device_popup and callback is not None:
+            original_callback = callback
+
+            def callback(result, popup):
+                if result != 1 and "dmm connection lost" not in str(title).lower():
+                    self.abort_event.set()
+                    QTimer.singleShot(0, self.abort_test)
+                original_callback(result, popup)
+
         with self._popup_queue_lock:
             self._popup_queue.append((title, message, image_path, buttons, timer_seconds, callback))
         # Use signal to safely trigger from background threads
@@ -1762,8 +2309,13 @@ class SingleTestScreen(QMainWindow):
         try:
             popup = OperatorInfoPopup(
                 title=title, message=message, image_path=image_path,
-                buttons=buttons, timer_seconds=timer_seconds, parent=self
+                buttons=buttons, timer_seconds=timer_seconds, parent=self,
+                split_retry_buttons=(buttons == "retry_abort" and "psu disconnected" in str(title).lower()),
             )
+            if (buttons == "retry_abort" and any(token in str(title).lower() for token in (
+                    "psu disconnected", "dmm connection lost", "oscilloscope connection required"))):
+                popup.retry_btn.setText("Retry Connection")
+                popup.abort_btn.setText("Abort Test / Close")
         except RuntimeError:
             # Parent window itself is mid-teardown — nothing to show.
             self._popup_busy = False
@@ -1789,7 +2341,6 @@ class SingleTestScreen(QMainWindow):
             popup.show()
         except RuntimeError:
             pass
-        QApplication.processEvents()
         
     def apply_entry_mode(self):
         """
@@ -1833,7 +2384,7 @@ class SingleTestScreen(QMainWindow):
         SCPI Command: SYST:LOCK ON (DP832 Datasheet §5.2)
         """
         self.psu_send_command(PSUCommands.SYSTEM_LOCK_ON)
-        self.log_signal.emit("PSU front panel LOCKED (SYST:LOCK ON)", False)
+        _psu_terminal_log("PSU front panel LOCKED (SYST:LOCK ON)")
         
     def _safe_set_remote(self):
         """
@@ -1856,7 +2407,7 @@ class SingleTestScreen(QMainWindow):
         SCPI Command: SYST:LOCK OFF (DP832 Datasheet §5.2)
         """
         self.psu_send_command(PSUCommands.SYSTEM_LOCK_OFF)
-        self.log_signal.emit("PSU front panel UNLOCKED (SYST:LOCK OFF)", False)
+        _psu_terminal_log("PSU front panel UNLOCKED (SYST:LOCK OFF)")
 
     def _safe_shutdown_all_psu_channels(self, context: str = "") -> bool:
         """
@@ -1867,66 +2418,206 @@ class SingleTestScreen(QMainWindow):
         _psu_shutdown_in_progress immediately so any in-flight reconnect
         thread refuses to restore outputs.
         """
+        SingleTestScreen._mark_ch1_intentionally_off(self)
         self._psu_shutdown_in_progress = True
         try:
             with self._psu_shutdown_lock:
                 print(f"[PSU SHUTDOWN] Starting emergency shutdown ({context})")
+                if self.psu_owner is None:
+                    raise RuntimeError("authoritative ConnectionWorker PSU owner is unavailable")
 
-                inst = self.psu_inst
-                inst_is_valid = False
-                if inst is not None:
+                results = {}
+
+                def shutdown_on_session(inst):
                     try:
-                        with self.psu_lock:
-                            inst.write("*CLS")
-                        inst_is_valid = True
-                        print("[PSU SHUTDOWN] Using current PSU connection")
-                    except Exception as e:
-                        print(
-                            f"[PSU SHUTDOWN] Existing PSU handle invalid - rediscovering PSU ({e})"
+                        inst.write("*CLS")
+                    except Exception as exc:
+                        if self.psu_owner is None:
+                            raise RuntimeError(f"current PSU session failed its probe: {exc}") from exc
+                        manager = getattr(self.psu_owner, "resource_managers", {}).get("psu")
+                        resource = (
+                            getattr(inst, "resource_name", None)
+                            or getattr(self.psu_owner, "psu_connection", None)
                         )
-
-                if not inst_is_valid:
-                    try:
-                        if self.rm is None:
-                            import pyvisa as _pyvisa
-                            self.rm = _pyvisa.ResourceManager()
-                        inst = self.find_psu()
-                        if inst:
-                            self.psu_inst = inst
-                            print("[PSU SHUTDOWN] Fresh PSU handle acquired for shutdown")
-                        else:
-                            print(
-                                "[PSU SHUTDOWN] CRITICAL: PSU unavailable; channel state could not be commanded OFF"
-                            )
-                            return False
-                    except Exception as e:
-                        print(f"[PSU SHUTDOWN] CRITICAL: PSU rediscovery failed - {e}")
-                        return False
-
-                all_ok = True
-                for ch in (1, 2, 3):
-                    try:
-                        with self.psu_lock:
-                            inst.write(f"INST:NSEL {ch}")
+                        if manager is None:
+                            raise RuntimeError("authoritative PSU ResourceManager is unavailable") from exc
+                        from psu.psu_helpers import find_psu, find_psu_specific
+                        replacement = (
+                            find_psu_specific(resource, rm=manager)
+                            if resource else find_psu(rm=manager)
+                        )
+                        if replacement is None:
+                            raise RuntimeError("PSU rediscovery failed after the current session probe") from exc
+                        # The transaction holds the owner's RLock. Publishing
+                        # re-enters that same lock, so no other consumer can
+                        # observe or retire the replacement mid-sweep.
+                        self._adopt_psu_session(replacement)
+                        inst = replacement
+                    for channel in (1, 2, 3):
+                        try:
+                            inst.write(f"INST:NSEL {channel}")
                             time.sleep(0.1)
                             inst.write("OUTP OFF")
                             time.sleep(0.1)
-                        print(f"[PSU SHUTDOWN] Ch{ch} OFF")
-                    except Exception as e:
-                        all_ok = False
-                        print(f"[PSU SHUTDOWN] FAILED: Ch{ch} OFF - {e}")
+                            state = inst.query("OUTP?").strip().upper()
+                            verified = state in ("0", "OFF")
+                            results[channel] = (verified, state)
+                            print(
+                                f"[PSU SHUTDOWN] CH{channel} OFF "
+                                f"{'verified' if verified else 'NOT verified'} (OUTP?={state!r})"
+                            )
+                        except Exception as exc:
+                            results[channel] = (False, f"{type(exc).__name__}: {exc}")
+                            print(f"[PSU SHUTDOWN] FAILED: CH{channel} OFF/readback - {exc}")
 
-                if all_ok:
-                    print(
-                        f"[PSU SHUTDOWN] All PSU channels OFF successfully ({context})"
-                    )
+                try:
+                    # _psu_transaction acquires the authoritative owner lock,
+                    # resolves its current handle under that lock, and keeps
+                    # the entire three-channel sweep on that exact session.
+                    self._psu_transaction(shutdown_on_session)
+                except Exception as exc:
+                    print(f"[PSU SHUTDOWN] CRITICAL: authoritative PSU transaction failed - {exc}")
+                    return False
+
+                self._single_shutdown_channel_results = results
+                all_ok = len(results) == 3 and all(ok for ok, _detail in results.values())
+                if not all_ok:
+                    for channel in (1, 2, 3):
+                        if not results.get(channel, (False, "not attempted"))[0]:
+                            print(
+                                f"[PSU SHUTDOWN] CH{channel} failure detail: "
+                                f"{results.get(channel, (False, 'not attempted'))[1]}"
+                            )
+                    print(f"[PSU SHUTDOWN] CRITICAL: one or more channels unverified ({context})")
                 else:
-                    print(
-                        f"[PSU SHUTDOWN] CRITICAL: one or more channels could not be confirmed OFF ({context})"
-                    )
+                    print(f"[PSU SHUTDOWN] All PSU channels OFF successfully ({context})")
                 return all_ok
         finally:
             self._psu_shutdown_in_progress = False
+
+    def _safe_shutdown_test_channels(self, context: str = "") -> bool:
+        """Shut down and verify CH1/CH2 only; CH3 belongs to the ISTJ lifecycle."""
+        self._psu_shutdown_in_progress = True
+        try:
+            return self._abort_shutdown_psu_ch1_ch2(context or "test cleanup", command_off=True)
+        finally:
+            self._psu_shutdown_in_progress = False
+
+    @staticmethod
+    def _mark_ch1_intentionally_off(screen):
+        """Record CH1 OFF intent before issuing a potentially ambiguous write."""
+        screen._ch1_output_enabled = False
+        screen._ch1_intent_version = getattr(screen, "_ch1_intent_version", 0) + 1
+
+    def _abort_shutdown_psu_ch1_ch2(self, stage: str, command_off=True, verify_output=True) -> bool:
+        """Shut down CH1/CH2 through the independent authoritative PSU owner."""
+        if command_off:
+            SingleTestScreen._mark_ch1_intentionally_off(self)
+            from psu.psu_transactions import abort_shutdown_ch1_ch2
+            owner = getattr(self, "psu_owner", None)
+            try:
+                result = abort_shutdown_ch1_ch2(
+                    owner, getattr(self, "psu_lock", None), getattr(self, "psu_inst", None),
+                    verify_output=verify_output,
+                    on_session=lambda inst: setattr(self, "psu_inst", inst),
+                    diagnostic=print,
+                )
+                results = {
+                    channel: bool(outcome.get("success", outcome.get("verified_off")))
+                    for channel, outcome in result.channels.items()
+                }
+            except Exception as exc:
+                print(f"[PSU ABORT] Authoritative PSU recovery/cleanup failed ({stage}): {type(exc).__name__}: {exc}")
+                results = {1: False, 2: False}
+            for channel in (1, 2):
+                ok = results.get(channel, False)
+                _worker_diagnostic(
+                    self,
+                    f"PSU CH{channel} OFF {'verified' if verify_output and ok else 'command sent' if ok else 'command failed'} ({stage})",
+                )
+                if not ok:
+                    self.log_signal.emit(
+                        f"PSU CH{channel} OFF {'could not be verified' if verify_output else 'command failed'}.",
+                        True,
+                    )
+            self._abort_psu_off_results = results
+            return len(results) == 2 and all(results.values())
+
+        # Preserve the legacy verify-only mode for callers that explicitly
+        # request it; abort and normal cleanup always issue targeted OFF.
+        results = {}
+        def shutdown(inst):
+            for channel in (1, 2):
+                ok = False
+                try:
+                    if command_off:
+                        inst.write(f":OUTP CH{channel},OFF")
+                        time.sleep(0.05)
+                    if verify_output:
+                        state = inst.query(f":OUTP? CH{channel}").strip().upper()
+                    if verify_output and not command_off and state not in ("0", "OFF"):
+                        inst.write(f":OUTP CH{channel},OFF")
+                        time.sleep(0.05)
+                        state = inst.query(f":OUTP? CH{channel}").strip().upper()
+                    ok = (state in ("0", "OFF")) if verify_output else bool(command_off)
+                except Exception as exc:
+                    print(f"[ABORT] CH{channel} OFF command{'/readback' if verify_output else ''} failed ({stage}): {exc}")
+                results[channel] = ok
+        try:
+            self._psu_transaction(shutdown)
+        except Exception as exc:
+            print(f"[ABORT] Authoritative PSU transaction failed ({stage}): {exc}")
+            results.update({ch: False for ch in (1, 2) if ch not in results})
+        for channel in (1, 2):
+            ok = results.get(channel, False)
+            _worker_diagnostic(self,
+                f"PSU CH{channel} OFF {'verified' if verify_output and ok else 'command sent' if ok else 'command failed'} ({stage})")
+            if not ok:
+                self.log_signal.emit(f"PSU CH{channel} OFF {'could not be verified' if verify_output else 'command failed'}.", True)
+        self._abort_psu_off_results = results
+        return all(results.values())
+
+    def _shutdown_reconnect_outputs(self, context: str) -> bool:
+        if getattr(self, "_exit_pending", False) and getattr(self, "_exit_action", None) == "back":
+            return True
+        if (self.abort_event.is_set()
+                or getattr(self, "_psu_shutdown_in_progress", False)):
+            return self._abort_shutdown_psu_ch1_ch2("reconnect cancelled by abort")
+        return self._safe_shutdown_all_psu_channels(context=context)
+
+    def _wait_for_reconnect_ack(self) -> bool:
+        """Wait for operator acknowledgement without trapping an active abort."""
+        while not self._reconnect_event.wait(0.1):
+            if (self.abort_event.is_set()
+                    or getattr(self, "_psu_shutdown_in_progress", False)
+                    or not self.test_running):
+                return False
+        return not self.abort_event.is_set()
+
+    def _request_instrument_retry(self, instrument: str, reason: str) -> bool:
+        """Ask for another device-specific recovery attempt without blocking Qt."""
+        self._reconnect_event.clear()
+        choice = {"retry": False}
+        if instrument == "PSU":
+            title = "PSU Disconnected"
+            message = (
+                "Automatic recovery was unsuccessful. Check that the PSU is powered ON, "
+                "the USB cable is secure at both ends, and Windows recognizes its USBTMC connection.\n\n"
+                "Retry Connection repeats the existing PSU recovery. Abort Test / Close stops the test."
+            )
+        else:
+            title = f"{instrument} Connection Lost"
+            message = f"{instrument} recovery failed.\n\nRecovery failure reason: {reason}"
+        self._queue_popup(
+            title, message, None, "retry_abort", None,
+            callback=lambda result, popup: (
+                choice.__setitem__("retry", result == 1),
+                self._reconnect_event.set(),
+            ),
+        )
+        if not self._wait_for_reconnect_ack():
+            return False
+        return choice["retry"] and not self.abort_event.is_set()
 
     def _reconnect_should_abort(self, my_generation: int) -> bool:
         """
@@ -1954,20 +2645,20 @@ class SingleTestScreen(QMainWindow):
             )
             return False
 
-        all_ok = True
-        with self.psu_lock:
-            for ch in channels:
-                try:
-                    self.psu_inst.write(f"INST:NSEL {ch}")
-                    time.sleep(0.1)
-                    self.psu_inst.write("OUTP OFF")
-                    time.sleep(0.1)
-                except Exception as e:
-                    all_ok = False
-                    self.log_signal.emit(f"⚠ Failed to turn OFF Ch{ch}: {e}", True)
+        channels = tuple(channels)
+        results = {}
+        for ch in channels:
+            try:
+                results[ch] = self._ensure_psu_channel_off(ch)
+            except Exception as e:
+                results[ch] = False
+                _worker_diagnostic(self, f"Failed to verify CH{ch} OFF: {type(e).__name__}: {e}")
+                self.log_signal.emit(f"PSU CH{ch} OFF failed. See terminal diagnostics.", True)
+        all_ok = all(results.get(ch, False) for ch in channels)
 
         if all_ok:
-            self.log_signal.emit(f"PSU OUTPUT TURNED OFF{f' ({context})' if context else ''}", False)
+            for ch in channels:
+                _psu_terminal_log(f"CH{ch} OUTPUT OFF")
         else:
             self.log_signal.emit(
                 f"⚠ PSU OFF completed with errors{f' ({context})' if context else ''} — verify hardware manually",
@@ -1978,15 +2669,12 @@ class SingleTestScreen(QMainWindow):
     def set_channel_current_with_ocp(self, channel: int, current: float, margin: float = 0.2):
         ocp_level = round(current + margin, 3)
         self.psu_send_command(f"INST:NSEL {channel}")
-        time.sleep(0.05)
         self.psu_send_command(f"SOUR{channel}:CURR {current}")
         self.psu_send_command(f"SOUR{channel}:CURR:PROT {ocp_level}")
         self.psu_send_command(f"SOUR{channel}:CURR:PROT:STAT ON")
         self.channel_ocp_limits[channel] = ocp_level
         self._ocp_tripped_channels.discard(channel)
-        self.log_signal.emit(
-            f"Ch{channel} OCP armed at {ocp_level}A (set {current}A + {margin}A margin)", False
-        )
+        print(f"Ch{channel} OCP armed at {ocp_level}A (set {current}A + {margin}A margin)")
         
     def debug_active_channel(self, tag: str):
         try:
@@ -1997,90 +2685,71 @@ class SingleTestScreen(QMainWindow):
         except Exception as e:
             print(f"[{tag}] DEBUG ERROR:", e)
 
-    def worker_channel_1(self):
-        """
-        CHANNEL 1
-        Voltage: 28V
-        Current: 2.6A
-        Output ON until task completes
-        """
+    def _configure_and_enable_psu_channel(self, channel: int, voltage: float, current: float):
+        """Select, configure, protect and enable one output atomically."""
+        ocp_level = round(current + 0.2, 3)
 
         self.psu_send_command("*CLS")
-        self.psu_send_command("INST:NSEL 1")
-        time.sleep(0.1)
+        self.psu_send_command(f"INST:NSEL {channel}")
+        self.psu_send_command(f"SOUR{channel}:VOLT {voltage:.1f}")
+        if channel == 1 and float(voltage) == 28.0:
+            message = "Power Supply set to 28V, CH1"
+            _psu_terminal_log(message)
+            self.log_signal.emit(message, False)
+        self.psu_send_command(f"SOUR{channel}:CURR {current}")
+        self.psu_send_command(f"SOUR{channel}:CURR:PROT {ocp_level}")
+        self.psu_send_command(f"SOUR{channel}:CURR:PROT:STAT ON")
+        self.psu_send_command(f"OUTP CH{channel},ON")
+        if channel == 1 and float(voltage) == 28.0:
+            message = "CH1 OUTPUT ON"
+            _psu_terminal_log(message)
+            self.log_signal.emit(message, False)
+        if channel == 1:
+            # The output state is updated only after the channel-qualified
+            # ON command and its readback have both succeeded.
+            self._ch1_output_enabled = True
+        self.channel_ocp_limits[channel] = ocp_level
+        self._ocp_tripped_channels.discard(channel)
 
-        self.psu_send_command("SOUR1:VOLT 28.0")
-        self.set_channel_current_with_ocp(1, 2.6)
-
-        self.psu_send_command("OUTP ON")
-        time.sleep(0.5)   # ⏳ let PSU settle
+    def worker_channel_1(self):
+        self._configure_and_enable_psu_channel(1, 28.0, 2.6)
+        time.sleep(0.5)
         self.start_voltage_monitoring()
-        
         self.current_channel = 1
-        self.log_signal.emit("Ch1 OUTPUT ON (28V, 2.6A)", False)
         self.operator_event.clear()
         time.sleep(2)
-        
 
-
-    
     def worker_ch2_28v(self):
-        self.psu_send_command("*CLS")
-        self.psu_send_command("INST:NSEL 2")
-        time.sleep(0.1)
-
-        self.psu_send_command("SOUR2:VOLT 28.0")
-        self.set_channel_current_with_ocp(2, 2.0)
-
-        self.psu_send_command("OUTP ON")
-        time.sleep(0.5)   # ⏳ let PSU settle
+        self._configure_and_enable_psu_channel(2, 28.0, 2.0)
+        _psu_terminal_log("Power Supply set to 28V, CH2")
+        time.sleep(0.5)
         self.start_voltage_monitoring()
         self.current_channel = 2
-        self.log_signal.emit("Ch2 OUTPUT ON (28V, 2.0A)", False)
-        
+        _psu_terminal_log("CH2 OUTPUT ON")
 
     def worker_ch3_5v(self):
-        self.psu_send_command("*CLS")
-        self.psu_send_command("INST:NSEL 3")
-        time.sleep(0.1)
-
-        self.psu_send_command("SOUR3:VOLT 5.0")
-        self.set_channel_current_with_ocp(3, 1.0)
-
-        self.psu_send_command("OUTP ON")
-        time.sleep(0.5)   # ⏳ let PSU settle
+        self._configure_and_enable_psu_channel(3, 5.0, 1.0)
+        _psu_terminal_log("Power Supply set to 5V, CH3")
+        time.sleep(0.5)
         self.start_voltage_monitoring()
         self.current_channel = 3
-        self.log_signal.emit("Ch3 OUTPUT ON (5V, 1.0A)", False)
+        _psu_terminal_log("CH3 OUTPUT ON")
 
     def worker_ch2_12v(self):
-        self.psu_send_command("*CLS")
-        self.psu_send_command("INST:NSEL 2")
-        time.sleep(0.1)
-
-        self.psu_send_command("SOUR2:VOLT 12.0")
-        self.set_channel_current_with_ocp(2, 2.0)
-
-        self.psu_send_command("OUTP ON")
-        time.sleep(0.5)   # ⏳ let PSU settle
+        self._configure_and_enable_psu_channel(2, 12.0, 2.0)
+        _psu_terminal_log("Power Supply set to 12V, CH2")
+        time.sleep(0.5)
         self.start_voltage_monitoring()
         self.current_channel = 2
-        self.log_signal.emit("Ch2 OUTPUT ON (12V, 2.0A)", False)
-
+        _psu_terminal_log("CH2 OUTPUT ON")
 
     def worker_ch2_5v(self):
-        self.psu_send_command("*CLS")
-        self.psu_send_command("INST:NSEL 2")
-        time.sleep(0.1)
-
-        self.psu_send_command("SOUR2:VOLT 5.0")
-        self.set_channel_current_with_ocp(2, 2.0)
-
-        self.psu_send_command("OUTP ON")
-        time.sleep(0.5)   # ⏳ let PSU settle
+        self._configure_and_enable_psu_channel(2, 5.0, 2.0)
+        _psu_terminal_log("Power Supply set to 5V, CH2")
+        time.sleep(0.5)
         self.start_voltage_monitoring()
         self.current_channel = 2
-        self.log_signal.emit("Ch2 OUTPUT ON (5V, 2.0A)", False)
+        _psu_terminal_log("CH2 OUTPUT ON")
   
     def select_psu_channel(self, channel: int) -> bool:
         if channel not in [1, 2]:
@@ -2091,7 +2760,7 @@ class SingleTestScreen(QMainWindow):
             return False
 
         self.current_channel = channel
-        self.log_signal.emit(f"Channel {channel} selected (LOGICAL ONLY)", False)
+        _psu_terminal_log(f"Channel {channel} selected (LOGICAL ONLY)")
         return True
 
 
@@ -2111,13 +2780,17 @@ class SingleTestScreen(QMainWindow):
         
         try:
             time.sleep(0.1)
-            self.psu_send_command(f"INST:NSEL {channel}")
             command = PSUCommands.VOLTAGE_SET.format(voltage)
-            self.psu_send_command(command)
-            self.log_signal.emit(f"Ch{channel} voltage set to {voltage}V (SOUR:VOLT {voltage})", False)
+            self.psu_send_command(f"INST:NSEL {channel}")
+            self.psu_send_command(f"SOUR{channel}:VOLT {voltage}")
+            actual = float(self.psu_send_command(f"SOUR{channel}:VOLT?"))
+            if abs(actual - float(voltage)) > max(1e-6, abs(float(voltage)) * 1e-6):
+                raise RuntimeError("PSU voltage setpoint did not verify")
+            _psu_terminal_log(f"Power Supply set to {voltage:g}V, CH{channel}")
             return True
         except Exception as e:
-            self.log_signal.emit(f"ERROR: Failed to set voltage - {str(e)}", True)
+            _psu_terminal_log(f"Failed to set CH{channel} voltage to {voltage}V: {type(e).__name__}: {e}")
+            self.log_signal.emit(f"Power Supply CH{channel} voltage setting failed. See terminal diagnostics.", True)
             return False
 
     def set_psu_current(self, current: float, channel: int) -> bool:
@@ -2136,13 +2809,17 @@ class SingleTestScreen(QMainWindow):
         
         try:
             time.sleep(0.1)
-            self.psu_send_command(f"INST:NSEL {channel}")
             command = PSUCommands.CURRENT_SET.format(current)
-            self.psu_send_command(command)
-            self.log_signal.emit(f"Ch{channel} current limit set to {current}A (SOUR:CURR {current})", False)
+            self.psu_send_command(f"INST:NSEL {channel}")
+            self.psu_send_command(f"SOUR{channel}:CURR {current}")
+            actual = float(self.psu_send_command(f"SOUR{channel}:CURR?"))
+            if abs(actual - float(current)) > max(1e-6, abs(float(current)) * 1e-6):
+                raise RuntimeError("PSU current setpoint did not verify")
+            _psu_terminal_log(f"CH{channel} current limit set to {current}A (SOUR:CURR {current})")
             return True
         except Exception as e:
-            self.log_signal.emit(f"ERROR: Failed to set current - {str(e)}", True)
+            _psu_terminal_log(f"Failed to set CH{channel} current limit to {current}A: {type(e).__name__}: {e}")
+            self.log_signal.emit(f"Power Supply CH{channel} current limit setting failed. See terminal diagnostics.", True)
             return False
 
     def turn_on_psu_output(self, channel: int) -> bool:
@@ -2152,16 +2829,14 @@ class SingleTestScreen(QMainWindow):
             return False
         try:
             time.sleep(0.1)
-            with self.psu_lock:
-                # ── Re-check right before the write — the gap above is real ──
-                if self.abort_event.is_set() or getattr(self, "_psu_shutdown_in_progress", False):
-                    return False
-                self.psu_inst.write("*CLS")
-                time.sleep(0.05)
-                self.psu_inst.write(f"INST:NSEL {channel}")
-                time.sleep(0.05)
-                self.psu_inst.write("OUTP ON")
+            if self.abort_event.is_set() or getattr(self, "_psu_shutdown_in_progress", False):
+                return False
+            self.psu_send_command("*CLS")
+            self.psu_send_command(f"INST:NSEL {channel}")
+            self.psu_send_command(f"OUTP CH{channel},ON")
 
+            if channel == 1:
+                self._ch1_output_enabled = True
 
             # FORCE channel context ONCE
             # self.psu_send_command(f"INST:NSEL {channel}")
@@ -2169,10 +2844,11 @@ class SingleTestScreen(QMainWindow):
             # # Enable output
             # self.psu_send_command(PSUCommands.OUTPUT_ON)
 
-            self.log_signal.emit(f"Ch{channel} output turned ON (OUTP ON)", False)
+            _psu_terminal_log(f"CH{channel} OUTPUT ON")
             return True
         except Exception as e:
-            self.log_signal.emit(f"ERROR: Failed to turn on output - {str(e)}", True)
+            _psu_terminal_log(f"Failed to turn CH{channel} output ON: {type(e).__name__}: {e}")
+            self.log_signal.emit(f"PSU CH{channel} output ON failed. See terminal diagnostics.", True)
             return False
 
 
@@ -2191,25 +2867,19 @@ class SingleTestScreen(QMainWindow):
         
         try:
             time.sleep(0.1)
-            # self.psu_send_command(f"INST:NSEL {channel}")
-            # self.psu_send_command(PSUCommands.OUTPUT_OFF)
-            with self.psu_lock:
-                # ── Skip if a shutdown sweep is already handling this / handle is being torn down ──
-                if getattr(self, "_psu_shutdown_in_progress", False) or getattr(self, "_disconnect_in_progress", False):
-                    return False
-                self.psu_inst.write("*CLS")
-                time.sleep(0.05)
-                self.psu_inst.write(f"INST:NSEL {channel}")
-                time.sleep(0.05)
-                self.psu_inst.write("OUTP OFF")
+            if getattr(self, "_psu_shutdown_in_progress", False) or getattr(self, "_disconnect_in_progress", False):
+                return False
+            if not self._ensure_psu_channel_off(channel):
+                raise RuntimeError(f"CH{channel} OFF was not verified")
 
-            self.log_signal.emit(f"Ch{channel} output turned OFF (OUTP OFF)", False)
+            _psu_terminal_log(f"CH{channel} OUTPUT OFF")
             self.voltage_value = 0.0
             self.current_value = 0.0
             self.update_voltage_label()
             return True
         except Exception as e:
-            self.log_signal.emit(f"ERROR: Failed to turn off output - {str(e)}", True)
+            _psu_terminal_log(f"Failed to turn CH{channel} output OFF: {type(e).__name__}: {e}")
+            self.log_signal.emit(f"PSU CH{channel} output OFF failed. See terminal diagnostics.", True)
             return False
 
     def on_voltage_update(self, voltage: float, current: float):
@@ -2235,9 +2905,13 @@ class SingleTestScreen(QMainWindow):
         try:
             self.turn_off_psu_output(channel)
         except Exception as e:
-            self.log_signal.emit(f"ERROR: Failed to turn off Ch{channel} after OCP trip - {e}", True)
+            _worker_diagnostic(self, f"Failed to turn off CH{channel} after OCP trip: {type(e).__name__}: {e}")
+            self.log_signal.emit(f"PSU CH{channel} shutdown after overcurrent could not be verified.", True)
 
         self.abort_event.set()
+        cancel_inspection = getattr(self, "_cancel_inspection_pause", None)
+        if cancel_inspection:
+            cancel_inspection()
 
         self._queue_popup(
             "⚠ High Current Detected",
@@ -2345,16 +3019,41 @@ class SingleTestScreen(QMainWindow):
             popup.setWindowModality(Qt.NonModal)
             popup.setWindowFlags(popup.windowFlags() | Qt.WindowStaysOnTopHint)
             popup.show()
-            QApplication.processEvents()
             return
 
         self._queue_popup(title, message, image_path, buttons, timer_seconds,
                           callback=_callback)
+
+    def _show_dbra_monitor_popup(self, title, message, image_path, ready_state):
+        try:
+            previous_popup = getattr(self, "active_popup", None)
+            self.show_operator_popup(
+                title, message, image_path, "ok", None, rich_html=True,
+            )
+            popup = getattr(self, "active_popup", None)
+            if (popup is not None and popup is not previous_popup
+                    and getattr(popup, "dynamic_label", None) is not None):
+                ready_state["popup_ready"] = True
+            else:
+                ready_state["error"] = "The DBRA popup did not create its dynamic value label."
+        except Exception as exc:
+            ready_state["error"] = f"{type(exc).__name__}: {exc}"
+            print(f"[DBRA] Popup initialization failed: {ready_state['error']}")
+        finally:
+            ready_state["event"].set()
+
+    @pyqtSlot(float)
+    def _update_dbra_popup_value(self, value):
+        color = "red" if value > -40 else "green"
+        self.update_popup_signal.emit(
+            f"<span style='color:{color}'>DBRA value: {value:.2f} dBrA</span>"
+        )
         
 
     def check_abort(self):
         if self.abort_event.is_set():
             raise Exception("TEST_ABORTED_BY_USER")
+        self.inspection_checkpoint()
         # ── Block ALL test code while the Abort confirmation popup is up ────
         if not self._abort_pending_event.is_set():
             self._abort_pending_event.wait(timeout=60)
@@ -2378,6 +3077,7 @@ class SingleTestScreen(QMainWindow):
         - No Junction Box → existing flow
         - Junction Box (ALH4) → separate flow
         """
+        self.inspection_checkpoint()
         if self.is_junction_box_mode():
             return self.run_psu_automation_with_jbox()
         return self.run_psu_automation_no_jbox()
@@ -2389,7 +3089,6 @@ class SingleTestScreen(QMainWindow):
             self.log_signal.emit("Live voltage monitoring enabled", False)
             self.log_signal.emit("========== PSU AUTOMATION STARTING ==========", False)
             time.sleep(1)
-            self.start_device_monitoring()
             self.check_abort()
  
             # ── Single call handles NORM + STBY per connector + ground crew ──
@@ -2398,15 +3097,17 @@ class SingleTestScreen(QMainWindow):
             remove_tuning_hooks()
             time.sleep(0.5)
             # self.log_signal.emit("========== ALL JUNCTION BOX TESTS COMPLETED ==========", False)
+            self.inspection_checkpoint()
             self.completion_signal.emit()
  
         except Exception as e:
             if "TEST_ABORTED_BY_USER" not in str(e) and "PSU communication" not in str(e):
-                self.log_signal.emit(f"ERROR: Junction Box PSU automation failed - {str(e)}", True)
+                _worker_diagnostic(self, f"Junction Box PSU automation failed: {traceback.format_exc()}")
+                self.log_signal.emit("Junction Box test failed. See terminal diagnostics.", True)
                 self.show_popup_signal.emit(
                     "⚠ Unexpected Error",
                     "An unexpected error occurred during the test.\n\n"
-                    f"Details: {str(e)}\n\n"
+                    "Detailed diagnostics are available in the terminal output.\n\n"
                     "Please contact the administrator, or check the Help "
                     "section on the Login screen for assistance.",
                     None,
@@ -2439,11 +3140,12 @@ class SingleTestScreen(QMainWindow):
             self._teardown_no_jb()
         except Exception as e:
             if "TEST_ABORTED_BY_USER" not in str(e) and "PSU communication" not in str(e):
-                self.log_signal.emit(f"ERROR: PSU automation failed - {str(e)}", True)
+                _worker_diagnostic(self, f"PSU automation failed: {traceback.format_exc()}")
+                self.log_signal.emit("PSU automation failed. See terminal diagnostics.", True)
                 self.show_popup_signal.emit(
                     "⚠ Unexpected Error",
                     "An unexpected error occurred during the test.\n\n"
-                    f"Details: {str(e)}\n\n"
+                    "Detailed diagnostics are available in the terminal output.\n\n"
                     "Please contact the administrator, or check the Help "
                     "section on the Login screen for assistance.",
                     None,
@@ -2462,7 +3164,6 @@ class SingleTestScreen(QMainWindow):
         time.sleep(0.1)
         self.freeze_psu_front_panel()
         time.sleep(0.2)
-        self.start_device_monitoring()
 
 
     # ── Stage 2: Power CH1 on (shared by NORM and STBY) ──────────────────────────
@@ -2479,7 +3180,6 @@ class SingleTestScreen(QMainWindow):
         self.log_signal.emit(
             "Connecting audio analyser input mic controller (J13) and phones connector (J15)", False
         )
-        QApplication.processEvents()
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j13_on):
             self.log_signal.emit("J13 MIC controller successfully connected", False);  time.sleep(0.5)
@@ -2490,31 +3190,29 @@ class SingleTestScreen(QMainWindow):
         else:
             self.log_signal.emit("ERROR: Failed to connect J13/J15", True)
 
-        QApplication.processEvents(); time.sleep(0.5)
+        time.sleep(0.5)
         self.check_abort()
 
         self.log_signal.emit("Connecting audio analyser generator output (J27)", False)
-        QApplication.processEvents()
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j27_on):
             self.log_signal.emit("J27 successfully connected", False); time.sleep(0.5)
         else:
             self.log_signal.emit("ERROR: Failed to connect J27", True)
 
-        QApplication.processEvents(); time.sleep(0.5)
+        time.sleep(0.5)
         self.check_abort()
 
         generator_control(self, level="750.0 uVrms", frequency=1000)
 
         self.log_signal.emit("Setting Switch S24 (NORM) to UP position", False)
-        QApplication.processEvents()
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_s24_on):
             self.log_signal.emit("S24 NORM successfully set to UP position", False); time.sleep(0.5)
         else:
             self.log_signal.emit("ERROR: Failed to set S24 to UP position", True)
 
-        QApplication.processEvents(); time.sleep(0.5)
+        time.sleep(0.5)
         self.check_abort()
         
         # 🛑 PAUSE POINT
@@ -2529,7 +3227,7 @@ class SingleTestScreen(QMainWindow):
         # ⏸ WAIT until operator clicks OK
         self.operator_event.wait()
         time.sleep(0.5)
-        self.log_signal.emit("INITIALIZATION COMPLETE", False)
+        self.log_signal.emit("========== INITIALIZATION COMPLETE ==========", False)
 
 
     # ── Stage 4: Run all NORM-mode tests ─────────────────────────────────────────
@@ -2537,16 +3235,19 @@ class SingleTestScreen(QMainWindow):
     def _run_norm_tests(self):
         tests = self.selected_tests or list(self.TEST_MAP.keys())
         for test in tests:
+            self.inspection_checkpoint()
             self.check_abort()
             pre = self.TEST_PRE_STEPS.get(test)
             if pre:
                 pre(self)
+                self.inspection_checkpoint()
             self.check_abort()
             func = self.TEST_MAP.get(test)
             if func:
                 self.log_signal.emit(f"Running {test}", False)
                 func(self)
                 time.sleep(0.5)
+                self.inspection_checkpoint()
             else:
                 self.log_signal.emit(f"Unknown test: {test}", True)
 
@@ -2597,11 +3298,13 @@ class SingleTestScreen(QMainWindow):
         time.sleep(0.5)
         self.check_abort()
         self.log_signal.emit("Switching all relays to default state", False)
-        QApplication.processEvents()
         if STM32RelayController.send_with_retry(STM32RelayController.set_default_states):
             self.log_signal.emit("Successfully set all relays to default states", False)
         else:
             self.log_signal.emit("ERROR: Failed to set relays to default states", True)
+            raise RuntimeError(
+                "Mandatory STBY relay reset failed; remaining test stages were stopped."
+            )
 
         self.log_signal.emit("COMMENCING TESTS UNDER STBY MODE", False)
 
@@ -2617,23 +3320,26 @@ class SingleTestScreen(QMainWindow):
         ]
         for msg, cmd, ok_msg in steps:
             self.log_signal.emit(msg, False)
-            QApplication.processEvents()
             if STM32RelayController.send_with_retry(cmd):
                 self.log_signal.emit(ok_msg, False)
             else:
                 self.log_signal.emit(f"ERROR: Failed — {msg}", True)
-            QApplication.processEvents(); time.sleep(0.5)
+            time.sleep(0.5)
             self.check_abort()
 
         # Steps 3-6 kept as log placeholders (same as original)
         for placeholder in [
             "Connecting power supply connector (J58)",
             "Connecting power supply connector (J60)",
-            "Power Supply set to 28V",
         ]:
             self.log_signal.emit(placeholder, False)
             time.sleep(0.5)
             self.check_abort()
+
+        # Retain the existing placeholder interval without logging an
+        # unexecuted voltage-setting operation.
+        time.sleep(0.5)
+        self.check_abort()
         
         self.log_signal.emit("Live voltage monitoring enabled", False)
         self.log_signal.emit("========== PSU AUTOMATION STARTING ==========", False)
@@ -2648,7 +3354,6 @@ class SingleTestScreen(QMainWindow):
         self.log_signal.emit(
             "Connecting audio analyser input mic controller (J13) and phones connector (J15)", False
         )
-        QApplication.processEvents()
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j13_on):
             self.log_signal.emit("J13 successfully connected", False); time.sleep(0.5)
@@ -2659,40 +3364,37 @@ class SingleTestScreen(QMainWindow):
         else:
             self.log_signal.emit("ERROR: Failed to connect J13/J15", True)
 
-        QApplication.processEvents(); time.sleep(0.5)
+        time.sleep(0.5)
         self.check_abort()
 
         self.log_signal.emit("Connecting audio analyser generator output (J27)", False)
-        QApplication.processEvents()
 
         if STM32RelayController.send_with_retry(STM32RelayController.set_j27_on):
             self.log_signal.emit("J27 successfully connected", False); time.sleep(0.5)
         else:
             self.log_signal.emit("ERROR: Failed to connect J27", True)
 
-        QApplication.processEvents(); time.sleep(0.5)
+        time.sleep(0.5)
         self.check_abort()
 
         generator_control(self, level="750.0 uVrms", frequency=1000, state="on")
 
         self.log_signal.emit("Setting Switch S24 (NORM) to Down position", False)
-        QApplication.processEvents()
         if STM32RelayController.send_with_retry(STM32RelayController.set_s24_off):
             self.log_signal.emit("Successfully set S24 to Down position", False); time.sleep(0.5)
         else:
             self.log_signal.emit("ERROR: Failed to set S24 to Down position", True)
 
-        QApplication.processEvents(); time.sleep(0.5)
+        time.sleep(0.5)
         self.check_abort()
 
         self.log_signal.emit("Setting Switch S25 (STBY) to UP position", False)
-        QApplication.processEvents()
         if STM32RelayController.send_with_retry(STM32RelayController.set_s25_on):
             self.log_signal.emit("Successfully set S25 to UP position", False); time.sleep(0.5)
         else:
             self.log_signal.emit("ERROR: Failed to set S25 to UP position", True)
 
-        QApplication.processEvents(); time.sleep(0.5)
+        time.sleep(0.5)
         self.check_abort()
         
         # 🛑 PAUSE POINT
@@ -2707,7 +3409,7 @@ class SingleTestScreen(QMainWindow):
         # ⏸ WAIT until operator clicks OK
         self.operator_event.wait()
         time.sleep(0.5)
-        self.log_signal.emit("===========INITIALIZATION COMPLETE=============", False)
+        self.log_signal.emit("========== INITIALIZATION COMPLETE ==========", False)
 
 
     # ── Stage 8: Run all STBY-mode tests ─────────────────────────────────────────
@@ -2715,10 +3417,12 @@ class SingleTestScreen(QMainWindow):
     def _run_stby_tests(self):
         tests = self.selected_tests or list(self.TEST_MAP_stby.keys())
         for test in tests:
+            self.inspection_checkpoint()
             self.check_abort()
             pre = self.TEST_PRE_STEPS_stby.get(test)
             if pre:
                 pre(self)
+                self.inspection_checkpoint()
             self.check_abort()
             func = self.TEST_MAP_stby.get(test)
             if func is None:
@@ -2726,6 +3430,7 @@ class SingleTestScreen(QMainWindow):
             self.log_signal.emit(f"Running {test}", False)
             func(self)
             time.sleep(0.5)
+            self.inspection_checkpoint()
 
         remove_tuning_hooks()
         self.log_signal.emit("==========All TESTS COMPLETED IN STBY MODE==========", False)
@@ -2734,20 +3439,14 @@ class SingleTestScreen(QMainWindow):
     # ── Stage 9: Teardown ─────────────────────────────────────────────────────────
 
     def _teardown_no_jb(self):
-        self.log_signal.emit("Switching all relays to default state", False)
-        QApplication.processEvents()
-        if STM32RelayController.send_with_retry(STM32RelayController.set_default_states):
-            self.log_signal.emit("All relays set to default states", False)
-        else:
-            self.log_signal.emit("ERROR: Failed to set relays to default states", True)
-
         time.sleep(2)
         self.check_abort()
 
-        self.log_signal.emit("Ch1 OUTPUT OFF", False)
+        _psu_terminal_log("CH1 OUTPUT OFF")
         self.log_signal.emit("✓ PSU automation COMPLETED", False)
         self.unfreeze_psu_front_panel()
         time.sleep(0.3)
+        self.inspection_checkpoint()
         self.completion_signal.emit()
                 
     def abortable_sleep(self, seconds: float, step: float = 0.1):
@@ -2764,11 +3463,6 @@ class SingleTestScreen(QMainWindow):
     # ========================================================================
     def showEvent(self, event):
         super().showEvent(event)
-        for listener in getattr(self, "device_listeners", []):
-            try:
-                listener.resume()
-            except Exception:
-                pass
 
     def _cleanup_session(self, reset_relays: bool = False):
         """
@@ -2780,6 +3474,9 @@ class SingleTestScreen(QMainWindow):
         hang on a resource this screen never let go of.
         """
         self.abort_event.set()
+        cancel_inspection = getattr(self, "_cancel_inspection_pause", None)
+        if cancel_inspection:
+            cancel_inspection()
         self._psu_shutdown_in_progress = True
         self._reconnect_generation += 1
         self.operator_event.set()
@@ -2791,21 +3488,13 @@ class SingleTestScreen(QMainWindow):
 
         self.abort_test_internal(reset_relays=reset_relays)
 
-        for listener in getattr(self, "device_listeners", []):
-            try:
-                listener.stop()
-                listener.wait(1500)
-            except Exception:
-                pass
-        self.device_listeners = []
-
         try:
-            if self.psu_inst:
+            if self.psu_inst and self.psu_owner is None:
                 with self.psu_lock:
                     self.psu_inst.close()
         except Exception:
             pass
-        self.psu_inst = None
+        self.psu_inst = getattr(self.psu_owner, "psu_inst", None)
 
         try:
             if getattr(self, "osc_conn", None):
@@ -2828,15 +3517,7 @@ class SingleTestScreen(QMainWindow):
             self.stop_voltage_monitoring()
         except Exception:
             pass
-        for listener in list(getattr(self, "device_listeners", [])):
-            try:
-                listener.stop()
-                listener.wait(2000)
-            except Exception:
-                pass
-        threads = list(getattr(self, "device_listeners", []))
-        threads += [self.psu_thread, self.init_thread,
-                    getattr(self, "_abort_worker", None)]
+        threads = [self.psu_thread, self.init_thread, getattr(self, "_abort_worker", None)]
         for t in threads:
             try:
                 if t is not None and t.isRunning():
@@ -2845,29 +3526,36 @@ class SingleTestScreen(QMainWindow):
                         _ORPHAN_THREADS.append(t)
             except RuntimeError:
                 pass
-        self.device_listeners = []
         if STM32RelayController._active_screen is self:
             STM32RelayController._active_screen = None
 
     def on_back_clicked(self):
+        if (getattr(self, "_abort_confirmation_open", False)
+                or getattr(self, "_exit_pending", False)):
+            return
+        abort_event = getattr(self, "abort_event", None)
+        if (getattr(self, "_abort_terminal", False)
+                or getattr(self, "_abort_request_in_progress", False)
+                or (abort_event is not None and abort_event.is_set())):
+            _navigate_back_after_terminal_abort(self)
+            return
         if self.test_running:
-            confirmation = AbortTestConfirmationPopup(self)
-            if confirmation.exec_() != QDialog.Accepted:
+            answer = QMessageBox.question(
+                self, "Test Running",
+                "A test is currently running. Going back will abort the test. Do you want to continue?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
                 return
-            self._cleanup_session(reset_relays=False)
-        else:
-            # test_running may still be False even though CH3 was already
-            # powered on during start_test()'s pre-power step — always confirm
-            # PSU is off before leaving the screen.
+            self._back_abort_confirmation_accepted = True
             try:
-                self._safe_shutdown_all_psu_channels(context="back - not running")
-            except Exception as e:
-                print(f"[BACK] PSU shutdown check failed: {e}")
-
-        self._stop_all_background_threads()
-        if self.previous_screen:
-            self.previous_screen.show()
-        self.hide()
+                self.abort_test()
+            finally:
+                self._back_abort_confirmation_accepted = False
+            if self.abort_event.is_set():
+                _navigate_back_after_terminal_abort(self)
+            return
+        self._begin_pending_exit("back")
         
 
 
@@ -2877,6 +3565,9 @@ class SingleTestScreen(QMainWindow):
         - Enable/disable jbox fields
         - If ALH4 selected → only ALH2 allowed in station box
         """
+        crash_event("JNBX_MODE_SELECTED" if text != "No Junction Box" else "STBX_MODE_SELECTED",
+                    screen=self, mode="Junction Box" if text != "No Junction Box" else "Station Box",
+                    registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
 
         is_no_junction_box = (text == "No Junction Box")
         self.jbox_serial.setEnabled(not is_no_junction_box)
@@ -2928,6 +3619,7 @@ class SingleTestScreen(QMainWindow):
         self.jbox_serial.setEnabled(False)
         self.mod_jbox_combo.setEnabled(False)
         self.lock_btn.setText("Unlock")
+        self.lock_btn.setIcon(load_ui_icon("unlock.svg"))
         self.logger.log("Configuration locked", False)
         self.log_signal.emit("Configuration LOCKED - Ready to start test", False)
 
@@ -2944,20 +3636,275 @@ class SingleTestScreen(QMainWindow):
         self.on_jbox_selection_changed(self.jbox_combo.currentText())
 
         self.lock_btn.setText("Lock On")
+        self.lock_btn.setIcon(load_ui_icon("unlock.svg"))
         self.logger.log("Configuration unlocked", False)
         self.log_signal.emit("Configuration UNLOCKED - You can now modify settings", False)
 
         # reapply entry restrictions
         self.apply_entry_mode()
 
+    def _prepare_startup_hardware(self):
+        """Discover/reuse instruments and validate relay readiness off-GUI."""
+        from core import dmm_reader
+        from devices.oscilloscope_connection import OscilloscopeConnection
+        from core.oscilloscope_helper import _get_active_non_osc_resources
+        previous_diagnostic_mode = getattr(self, "_hardware_startup_diagnostics", False)
+        self._hardware_startup_diagnostics = True
+        def timed(stage, operation):
+            if self.abort_event.is_set():
+                raise RuntimeError("Startup preparation cancelled before " + stage)
+            started_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
+            tick = time.perf_counter()
+            try:
+                result = operation()
+                if self.abort_event.is_set():
+                    raise RuntimeError("Startup preparation cancelled after " + stage)
+                if stage == "STM32 synchronization/readiness":
+                    ok = result in ("SYNC_CONFIRMED", "ALREADY_SYNCED")
+                else:
+                    ok = result is not False and result is not None
+                detail = f" detail={result}" if isinstance(result, str) else ("" if ok else f" result={result!r}")
+            except Exception as exc:
+                ended_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
+                print(
+                    f"[STARTUP TIMING] {stage} start={started_at} end={ended_at} "
+                    f"elapsed_ms={(time.perf_counter()-tick)*1000:.1f} result=FAIL "
+                    f"error={type(exc).__name__}: {exc}"
+                )
+                device = {
+                    "PSU discovery": "PSU",
+                    "PSU setup writes": "PSU",
+                    "DMM discovery/recovery": "DMM",
+                    "Oscilloscope close/discovery": "Oscilloscope",
+                    "STM32 synchronization/readiness": "ISTJ Controller",
+                }.get(stage)
+                if device:
+                    self._emit_startup_hardware_status(device, False)
+                raise
+            ended_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
+            print(
+                f"[STARTUP TIMING] {stage} start={started_at} end={ended_at} "
+                f"elapsed_ms={(time.perf_counter()-tick)*1000:.1f} "
+                f"result={'OK' if ok else 'FAIL'}{detail}"
+            )
+            device = {
+                "PSU discovery": "PSU",
+                "PSU setup writes": "PSU",
+                "DMM discovery/recovery": "DMM",
+                "Oscilloscope close/discovery": "Oscilloscope",
+                "STM32 synchronization/readiness": "ISTJ Controller",
+            }.get(stage)
+            if device:
+                self._emit_startup_hardware_status(device, ok)
+            return result
+
+        try:
+            getattr(self, "_startup_hardware_status", {}).pop("ISTJ Controller", None)
+            if self.abort_event.is_set():
+                return False, "Startup preparation cancelled."
+            if self.abort_event.is_set():
+                return False, "Startup preparation cancelled."
+
+            monitor = self.voltage_monitor_thread
+            self.voltage_stop_event.set()
+            if monitor is not None:
+                monitor.stop()
+                if not monitor.wait(3000):
+                    return False, "Voltage monitor did not stop before startup."
+            self.voltage_monitor_thread = None
+            self.voltage_value = self.current_value = 0.0
+            self.voltage_label_refresh_signal.emit()
+
+            def discover_psu():
+                owner = getattr(self, "psu_owner", None)
+                if owner is not None:
+                    # Test screens borrow the connection screen's live VISA
+                    # session. Never open a competing session if that owner
+                    # cannot provide a verified handle.
+                    self.psu_inst = getattr(owner, "psu_inst", None)
+                    if self.psu_inst is None:
+                        return False
+                    with self.psu_lock:
+                        identity = self.psu_inst.query("*IDN?").strip()
+                    return self.psu_inst if "RIGOL" in identity.upper() and "DP8" in identity.upper() else False
+                if self.psu_inst:
+                    try:
+                        with self.psu_lock:
+                            identity = self.psu_inst.query("*IDN?").strip()
+                        if "RIGOL" in identity.upper() and "DP8" in identity.upper():
+                            return self.psu_inst
+                    except Exception:
+                        identity = ""
+                    # A responsive but wrong/empty identity is just as unsafe
+                    # to reuse as a stale transport handle. Release it before
+                    # discovery so VISA cannot hand back a duplicate session.
+                    try:
+                        with self.psu_lock:
+                            self.psu_inst.close()
+                    except Exception:
+                        pass
+                    self.psu_inst = None
+                if self.abort_event.is_set():
+                    return False
+                import pyvisa as _pyvisa
+                if self.rm is None:
+                    self.rm = _pyvisa.ResourceManager()
+                self.psu_inst = self.find_psu()
+                return self.psu_inst
+
+            psu = timed("PSU discovery", discover_psu)
+
+            timed(
+                "DMM reset (conditional)",
+                lambda: "skipped; preserve existing handle and validate before rediscovery",
+            )
+            dmm_ok = timed("DMM discovery/recovery", lambda: dmm_reader.ensure_dmm_connected(self))
+            if not dmm_ok:
+                return False, "DMM connection/recovery did not establish a ready instrument."
+
+            def connect_scope():
+                old = getattr(self, "osc_conn", None)
+                if old is not None and getattr(old, "instrument", None) is not None:
+                    try:
+                        from devices.oscilloscope_connection import OSC_IO_LOCK
+                        with OSC_IO_LOCK:
+                            identity = old.instrument.query("*IDN?").strip()
+                        if (identity and "TEKTRONIX" in identity.upper()
+                                and old._is_oscilloscope(identity)):
+                            return old
+                    except Exception:
+                        pass
+                    if self.abort_event.is_set():
+                        return False
+                    old.close_instrument_only()
+                if self.abort_event.is_set():
+                    return False
+                scope = OscilloscopeConnection()
+                scope.claimed_visa_resources = _get_active_non_osc_resources(self)
+                self.osc_conn = scope
+                if scope.discover_and_connect():
+                    return scope
+                return False
+
+            scope = timed("Oscilloscope close/discovery", connect_scope)
+
+            def configure_psu():
+                if self.abort_event.is_set():
+                    return False
+                run_screen_psu_command(self, "*CLS")
+                time.sleep(0.2)
+                run_screen_psu_command(self, "SYST:REM")
+                time.sleep(0.2)
+                run_screen_psu_command(self, "*CLS")
+                time.sleep(0.2)
+                ch3_state = str(run_screen_psu_command(self, "OUTP? CH3")).strip().upper()
+                if ch3_state in ("1", "ON"):
+                    return True
+                if ch3_state not in ("0", "OFF"):
+                    raise RuntimeError(f"CH3 output state is unknown: {ch3_state!r}")
+                time.sleep(0.05)
+                run_screen_psu_command(self, "SOUR3:VOLT 5.0")
+                run_screen_psu_command(self, "SOUR3:CURR 1.0")
+                run_screen_psu_command(self, "OUTP CH3,ON")
+                return True
+
+            psu_setup = timed(
+                "PSU setup writes",
+                configure_psu,
+            )
+            if not psu_setup:
+                return False, "PSU CH3 ON could not be verified."
+
+            def synchronize_istj():
+                try:
+                    return STM32RelayController.prepare_and_sync(
+                        max_attempts=10, delay=1.0, screen=None,
+                        abort_event=self.abort_event,
+                    )
+                except Exception:
+                    STM32RelayController._last_sync_error = "ISTJ synchronization failed."
+                    return "CONTROLLER_UNAVAILABLE"
+
+            sync_status = timed(
+                "STM32 synchronization/readiness",
+                synchronize_istj,
+            )
+            if sync_status not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+                return False, "Microcontroller connection failed. Test was not started."
+            if self.abort_event.is_set():
+                return False, "Startup preparation cancelled before initialization."
+            return True, ""
+        except Exception as exc:
+            print(f"[STARTUP] Hardware preparation failed: {type(exc).__name__}: {exc}")
+            return False, f"Startup hardware preparation failed: {type(exc).__name__}: {exc}"
+        finally:
+            self._hardware_startup_diagnostics = previous_diagnostic_mode
+
+    def _emit_startup_hardware_status(self, device: str, connected: bool):
+        """Emit one clean status when a startup device state changes."""
+        states = getattr(self, "_startup_hardware_status", None)
+        if states is None:
+            states = self._startup_hardware_status = {}
+        if states.get(device) is connected:
+            return
+        states[device] = connected
+        status = {
+            ("PSU", True): "PSU Connected",
+            ("PSU", False): "PSU Connection Failed",
+            ("DMM", True): "DMM Connected",
+            ("DMM", False): "DMM Connection Failed",
+            ("Oscilloscope", True): "Oscilloscope Connected",
+            ("Oscilloscope", False): "Oscilloscope Connection Failed",
+            ("APx", True): "APx Connected",
+            ("APx", False): "APx Initialization Failed",
+            ("ISTJ Controller", True): "Microcontroller Connected ✓",
+            ("ISTJ Controller", False): "Microcontroller connection failed. Test was not started.",
+        }[(device, bool(connected))]
+        if device == "APx":
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] {status}")
+            if connected:
+                return
+        self.log_signal.emit(status, not connected)
+
+    def _bind_dmm_session_owner(self):
+        registry = getattr(self, "instrument_registry", None)
+        if registry is None:
+            return
+        from core import dmm_reader
+        app = QApplication.instance()
+        monitor = getattr(app, "_active_monitor", None) if app is not None else None
+        publisher = None
+        listener_state = None
+        if monitor is not None and getattr(monitor, "registry", None) is registry:
+            publisher = monitor.publish_run_all_dmm_session
+            listener_state = monitor.dmm_listener_diagnostics
+        dmm_reader.bind_instrument_registry(
+            registry, session_publisher=publisher,
+            listener_state_provider=listener_state,
+        )
+
     def start_test(self):
         """
         Start test after validation.
         Shows calibration dialog ONLY when No Junction Box / normal mode.
         """
+        latency_logger = getattr(self, "_log_start_latency", None)
+        if callable(latency_logger):
+            latency_logger("START_CLICKED", reset=True)
         # ── Guard: ignore duplicate clicks while a test is already running ──
-        if self.test_running:
+        if (self.test_running
+                or getattr(self, "_abort_terminal", False)
+                or getattr(self, "_abort_request_in_progress", False)):
+            _worker_diagnostic(
+                self,
+                "Start rejected by lifecycle guard: "
+                f"test_running={self.test_running}, "
+                f"abort_terminal={getattr(self, '_abort_terminal', False)}, "
+                f"abort_in_progress={getattr(self, '_abort_request_in_progress', False)}",
+            )
             return
+        if callable(latency_logger):
+            latency_logger("PREVIOUS_ABORT_STATE_CHECKED")
 
         # ── Guard 2: configuration must be locked before anything else ──
         if not self.config_locked:
@@ -2969,9 +3916,27 @@ class SingleTestScreen(QMainWindow):
         # Validate control panel
         if not self.validate_control_panel():
             return
+        _diagnostic_mode = "Junction Box" if self.is_junction_box_mode() else "Station Box"
+        begin_test_run(self, f"Single Test / {_diagnostic_mode}", self.instrument_registry, self.psu_owner)
+        crash_event("SINGLE_TEST_STARTED", screen=self, mode=_diagnostic_mode,
+                    registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None),
+                    test_generation=getattr(self, "_test_generation", 0) + 1)
+        self._test_generation = getattr(self, "_test_generation", 0) + 1
+        self._release_completed_worker_refs()
+        self._test_lifecycle_active = True
+        app = QApplication.instance()
+        register_test = getattr(app, "register_test_screen", None)
+        if callable(register_test):
+            register_test(self)
+        self._abort_report_save_started = False
+        self._abort_terminal = False
+        self._abort_report_decision_pending = False
+        self._abort_close_allowed = False
+        self._abort_worker_completion_ids = set()
+        self._abort_report_path = None
+        self._abort_pdf_path = None
+        self._reset_inspection_pause()
         self.log_signal.emit("Connecting with peripheral devices...", False)
-        QApplication.processEvents()
-        # AFTER:
         self._disconnect_done = False
         self._psu_error_handled = False
         self._disconnect_in_progress = False
@@ -2982,6 +3947,16 @@ class SingleTestScreen(QMainWindow):
         self.voltage_stop_event.clear()
         self.overall_test_passed = True
         self.abort_event.clear()
+        self._relay_ready_event.set()
+        self._relay_recovery_pending_current_command = False
+        self._relay_recovery_resume_pending = False
+        self._relay_recovery_snapshot_required = False
+        self._ch1_output_enabled = False
+        self._ch1_intent_version = 0
+        self._pending_ch1_restore_after_relay = False
+        self._pending_ch1_intent_version = None
+        self._reconnect_deadline = None
+        self._bind_dmm_session_owner()
         self.operator_event.clear()
         self._psu_ready_event.set()
         self._reconnect_event.clear()
@@ -2992,7 +3967,15 @@ class SingleTestScreen(QMainWindow):
         # ── Register this screen for the relay wrappers, clear stale state ──
         self._relay_error_active = False
         self._skip_relay_reset_on_abort = False
+        self._user_abort_cleanup_active = False
+        self._user_abort_cleanup_done = False
+        self._completion_cleanup_started = False
+        self._completion_cleanup_callback_handled = False
+        self._completion_cleanup_success = False
+        self._jbox_final_relay_reset_verified = False
+        self._abort_ui_logs_cleared = False
         STM32RelayController.register_screen(self)
+        install_relay_hooks(self)
         install_default_state_popup(self)      # live "Switching S27 OFF… 4 of 90" popup
         STM32RelayController.reset_relay_error_state()
         self._popup_busy = False
@@ -3005,123 +3988,95 @@ class SingleTestScreen(QMainWindow):
         # still executing on the listener thread. That race is a native VISA
         # driver call from two threads at once, which can crash the whole
         # process rather than raise a catchable Python exception.
-        for listener in getattr(self, "device_listeners", []):
+        self.start_btn.setEnabled(False)
+        self.abort_btn.setEnabled(False)
+        self.back_btn.setEnabled(False)
+        self._log_start_latency("DEVICE_SESSION_VALIDATION_STARTED")
+        self._startup_preparation_thread = StartupPreparationThread(self)
+        track_worker(self._startup_preparation_thread, label="SingleTestStartupPreparation",
+                     screen=self, mode=_diagnostic_mode,
+                     registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
+        startup_worker = self._startup_preparation_thread
+        generation = self._test_generation
+        startup_worker.prepared.connect(
+            lambda ready, error, g=generation, w=startup_worker:
+                self._on_startup_prepared_for_generation(g, w, ready, error)
+        )
+        self._startup_preparation_thread.start()
+        return
+
+    def _log_start_latency(self, event: str, reset: bool = False):
+        """Emit monotonic startup checkpoints without adding GUI-thread waits."""
+        now = time.perf_counter()
+        if reset or not hasattr(self, "_start_latency_origin"):
+            self._start_latency_origin = now
+        elapsed_ms = (now - self._start_latency_origin) * 1000.0
+        print(f"[START LATENCY] event={event} elapsed_ms={elapsed_ms:.1f}", flush=True)
+
+    def _on_startup_prepared_for_generation(self, generation, worker, ready, error):
+        if (generation != getattr(self, "_test_generation", None)
+                or worker is not getattr(self, "_startup_preparation_thread", None)):
+            _worker_diagnostic(self, f"Ignoring stale startup result for generation {generation}")
+            return
+        self._log_start_latency("DEVICE_SESSION_VALIDATION_COMPLETED")
+        self._on_startup_prepared(ready, error)
+
+    def _release_completed_worker_refs(self):
+        """Drop only stopped worker objects; live owners remain referenced."""
+        for name in (
+            "_startup_preparation_thread", "init_thread", "psu_thread",
+            "_abort_wait_thread", "_abort_worker", "_abort_report_thread",
+            "_completion_cleanup_thread", "_disconnect_cleanup_thread",
+        ):
+            worker = getattr(self, name, None)
+            if worker is None:
+                continue
+            is_running = getattr(worker, "isRunning", None)
+            if not callable(is_running):
+                continue
             try:
-                listener.stop()
-                listener.wait(1500)
-            except Exception:
-                pass
-        self.device_listeners = []
+                stopped = not is_running()
+            except RuntimeError:
+                stopped = True
+            if stopped:
+                setattr(self, name, None)
 
-        # ── Stop voltage monitor from previous run ──────────────────────
-        try:
-            self.stop_voltage_monitoring()
-        except Exception:
-            pass
-
-        # ── Always close stale PSU handle and re-open fresh each run ──
-        try:
-            if self.psu_inst:
-                try:
-                    with self.psu_lock:
-                        self.psu_inst.close()
-                except Exception:
-                    pass
-                self.psu_inst = None
-            # Reuse the existing ResourceManager if we already have one — only
-            # create a new one if this is truly the first run (self.rm is None).
-            # Closing and recreating rm here was invalidating osc_conn's separate
-            # session on this VISA backend.
-            import pyvisa as _pyvisa
-            if self.rm is None:
-                self.rm = _pyvisa.ResourceManager()
-            self.psu_inst = self.find_psu()
-            if self.psu_inst:
-                print("[PSU] Fresh PSU handle opened at test start")
-            else:
-                print("[PSU] PSU not found at test start — will retry in init")
-        except Exception as _fe:
-            print(f"[PSU] PSU re-open at test start failed: {_fe}")
-        # ── Force DMM reconnect fresh each run ──────────────────────────
-        try:
-            from core import dmm_reader
-            dmm_reader.reset_dmm()
-            print("[DMM] DMM handle reset — will reconnect fresh on first use")
-        except Exception as _de:
-            print(f"[DMM] DMM reset skipped (non-fatal): {_de}")
-        try:
-            if not dmm_reader.ensure_dmm_connected(self):
-                self.log_signal.emit("DMM connection aborted by user.", True)
-                return
-        except Exception as _de:
-            print(f"[DMM] ensure_dmm_connected failed: {_de}")
-            
-        # ── Force oscilloscope reconnect fresh each run ──────────────────
-        try:
-            from devices.oscilloscope_connection import OscilloscopeConnection
-            from core.oscilloscope_helper import _get_active_non_osc_resources 
-            if getattr(self, "osc_conn", None):
-                try:
-                    # close_instrument_only(), not close(): PSU/DMM are
-                    # already open by this point in start_test() — closing
-                    # the old scope's ResourceManager can invalidate their
-                    # sessions on this VISA backend.
-                    self.osc_conn.close_instrument_only()
-                except Exception:
-                    pass
-            self.osc_conn = OscilloscopeConnection()
-            self.osc_conn.claimed_visa_resources = _get_active_non_osc_resources(self)
-            if self.osc_conn.discover_and_connect():
-                ident = self.osc_conn.get_identification()
-                print(f"[SCOPE] Fresh oscilloscope handle opened: {ident.manufacturer} {ident.model}")
-            else:
-                print("[SCOPE] Oscilloscope not found at test start — autoset will skip later")
-        except Exception as _oe:
-            print(f"[SCOPE] Oscilloscope reconnect failed (non-fatal): {_oe}")
-        if self.psu_inst:
-            try:
-                with self.psu_lock:
-                    self.psu_inst.write("*CLS")
-                    time.sleep(0.2)
-                    self.psu_inst.write("SYST:REM")
-                    time.sleep(0.2)
-                    self.psu_inst.write("*CLS")
-                    time.sleep(0.2)
-
-                    # Turn OFF all channels once before enabling CH3
-                    for ch in (1, 2, 3):
-                        self.psu_inst.write(f"INST:NSEL {ch}")
-                        time.sleep(0.05)
-                        self.psu_inst.write("OUTP OFF")
-                        time.sleep(0.1)
-
-                    self.psu_inst.write("INST:NSEL 3")
-                    time.sleep(0.05)
-                    self.psu_inst.write("SOUR3:VOLT 5.0"); time.sleep(0.5)
-                    self.psu_inst.write("SOUR3:CURR 1.0"); time.sleep(0.5)
-                    self.psu_inst.write("OUTP ON"); time.sleep(0.5)
-                    time.sleep(0.3)
-            except Exception as _pe:
-                print(f"[PSU] CH3 pre-power failed (non-fatal): {_pe}")
-
-        # ── PSU handle is now stable — update listener reference and resume ──
-        for listener in getattr(self, "device_listeners", []):
-            try:
-                if isinstance(listener, PSUListener):
-                    listener.psu_inst = self.psu_inst   # point to fresh handle
-                    listener.fail_count = 0             # reset stale fail counter
-                listener.resume()
-            except Exception:
-                pass
-
-        try:
-            sync_ok = STM32RelayController.send_with_retry(STM32RelayController.sync)
-            if sync_ok:
-                print("[ISTJ CONTROLLER] Sync confirmed at test start")
-            else:
-                print("[ISTJ CONTROLLER] Sync sent — no response (already synced or benign)")
-        except Exception as _se:
-            print(f"[ISTJ CONTROLLER] Sync skipped at test start: {_se}")
+    def _on_startup_prepared(self, ready: bool, error: str):
+        if getattr(self, "_startup_close_pending", False):
+            self._startup_close_pending = False
+            remove_relay_hooks()
+            QTimer.singleShot(0, self.close)
+            return
+        if self.abort_event.is_set():
+            crash_event("SINGLE_TEST_STARTUP_CANCELLED", screen=self,
+                        registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
+            end_test_run(self, "aborted during startup",
+                         getattr(self, "instrument_registry", None), getattr(self, "psu_owner", None))
+            remove_relay_hooks()
+            self.test_running = False
+            self._test_lifecycle_active = False
+            self.start_btn.setEnabled(True)
+            self.abort_btn.setEnabled(True)
+            self.back_btn.setEnabled(True)
+            return
+        self.abort_btn.setEnabled(True)
+        self.back_btn.setEnabled(True)
+        if not ready:
+            crash_event("SINGLE_TEST_STARTUP_FAILED", screen=self,
+                        registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None),
+                        error_type="startup_not_ready")
+            end_test_run(self, "startup_failed",
+                         getattr(self, "instrument_registry", None), getattr(self, "psu_owner", None))
+            remove_relay_hooks()
+            self.test_running = False
+            self._test_lifecycle_active = False
+            self.start_btn.setEnabled(True)
+            self.back_btn.setEnabled(True)
+            if error:
+                print(f"[STARTUP] {error}")
+            if error != "Microcontroller connection failed. Test was not started.":
+                self.log_signal.emit("Hardware startup failed; test was not started. See terminal diagnostics.", True)
+            return
 
         # ── Rename log file to reflect mode, model, and time ──────────────
         _log_time = datetime.now().strftime("%d%m%Y_%H%M%S")
@@ -3147,7 +4102,6 @@ class SingleTestScreen(QMainWindow):
         self.start_btn.setEnabled(False)
 
         self.log_signal.emit("Connected with peripheral devices...", False)
-        QApplication.processEvents()
         
         model = self.alhx_combo.currentText().strip()
         now = datetime.now()
@@ -3210,8 +4164,7 @@ class SingleTestScreen(QMainWindow):
             self.log_text.clear()
 
             # ✅ Run initialization in background thread
-            self.init_thread = InitializationThread(self)
-            self.init_thread.start()
+            self._launch_initialization_timed()
             return
 
         # ✅ Normal mode → show calibration popup
@@ -3223,152 +4176,139 @@ class SingleTestScreen(QMainWindow):
             self.log_text.clear()
 
             # ✅ Run initialization in background thread
-            self.init_thread = InitializationThread(self)
-            self.init_thread.start()
+            self._launch_initialization_timed()
+        else:
+            self.test_running = False
+            self._test_lifecycle_active = False
+            self.start_btn.setEnabled(True)
+            self.abort_btn.setEnabled(True)
+            self.back_btn.setEnabled(True)
 
 
+
+    def _launch_initialization_timed(self):
+        old = getattr(self, "init_thread", None)
+        if old is not None and old.isRunning():
+            _worker_diagnostic(self, "Duplicate initialization launch ignored; worker is already running")
+            return
+        started_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
+        tick = time.perf_counter()
+        self.init_thread = InitializationThread(self)
+        track_worker(self.init_thread, label="SingleTestInitialization", screen=self,
+                     registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
+        failed_signal = getattr(self.init_thread, "failed", None)
+        if failed_signal is not None:
+            failed_signal.connect(self._on_initialization_failed)
+        self.init_thread.start()
+        latency_logger = getattr(self, "_log_start_latency", None)
+        if callable(latency_logger):
+            latency_logger("INITIALIZATION_WORKER_STARTED")
+        print(
+            f"[STARTUP TIMING] Initialization worker launch start={started_at} "
+            f"end={datetime.now().astimezone().isoformat(timespec='milliseconds')} "
+            f"elapsed_ms={(time.perf_counter()-tick)*1000:.1f} result=OK"
+        )
+
+    def _on_initialization_failed(self, detail):
+        """Restore the screen after the background startup sequence fails."""
+        if self.abort_event.is_set() or getattr(self, "_exit_pending", False):
+            return
+        crash_event("SINGLE_TEST_INITIALIZATION_FAILED", screen=self,
+                    registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None),
+                    detail=str(detail)[:3000])
+        end_test_run(self, "initialization_failed",
+                     getattr(self, "instrument_registry", None), getattr(self, "psu_owner", None))
+        _worker_diagnostic(self, f"Initialization failed: {detail}")
+        app = QApplication.instance()
+        self.test_running = False
+        self._test_lifecycle_active = False
+        self._abort_request_in_progress = False
+        for name in ("start_btn", "abort_btn", "back_btn", "lock_btn"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.setEnabled(True)
+        remove_apx_recovery_hooks()
+        remove_relay_hooks()
+        remove_tuning_hooks()
+        self.log_signal.emit("Hardware initialization failed. See terminal diagnostics.", True)
+        self._queue_popup(
+            "Initialization Failed",
+            "Hardware initialization failed. See terminal diagnostics.",
+            None, "ok", None,
+        )
 
     def run_initialization(self):
-        if not self.is_junction_box_mode():
-            box_init.run_init_sb(self)
+        try:
+            self.inspection_checkpoint()
+            latency_logger = getattr(self, "_log_start_latency", None)
+            if callable(latency_logger):
+                latency_logger("FIRST_TEST_OPERATION_STARTED")
+            if not self.is_junction_box_mode():
+                box_init.run_init_sb(self)
+            self.inspection_checkpoint()
 
-        self.psu_thread = PSUAutomationThread(self)
-        self.psu_thread.start()
+            # Do not launch PSU automation if abort arrived as initialization
+            # finished. This mirrors Full Test's worker handoff.
+            self.check_abort()
+
+            self.psu_thread = PSUAutomationThread(self)
+            track_worker(self.psu_thread, label="SingleTestPSUAutomation", screen=self,
+                         registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
+            generation = getattr(self, "_test_generation", None)
+            self.psu_thread.finished.connect(
+                lambda g=generation: self._inspection_worker_finished_for_generation(g)
+            )
+            self.psu_thread.start()
+            if callable(latency_logger):
+                latency_logger("TEST_WORKER_STARTED")
+        except Exception as exc:
+            if "TEST_ABORTED_BY_USER" in str(exc):
+                print("[INIT] Initialization aborted by user.")
+                return
+            raise
+
+    def _inspection_worker_finished(self):
+        # If Junction Box initialization exits before its first verified relay
+        # reset, restore monitoring but keep CH3 recovery blocked.
+        InspectionPauseMixin._inspection_worker_finished(self)
 
 
         
 
-    def start_device_monitoring(self):
-        """
-        Start device listeners. Reuses existing healthy listeners across runs
-        instead of destroying and recreating them — avoids false-disconnect
-        on second test run.
-        """
-        # ── PSU listener: reuse if already running, else create fresh ──
-        existing_psu = next(
-            (l for l in self.device_listeners if isinstance(l, PSUListener)),
-            None
-        )
-        if existing_psu is not None and existing_psu.isRunning():
-            existing_psu.psu_inst = self.psu_inst
-            existing_psu.fail_count = 0
-            existing_psu.resume()
-            print("[DEVICE MONITOR] PSU listener reused from previous run")
-        else:
-            if not self.psu_inst:
-                try:
-                    if self.rm:
-                        self.psu_inst = self.find_psu()
-                except Exception as e:
-                    print(f"[DEVICE MONITOR] find_psu skipped — rm not ready: {e}")
-                    return
-            if self.psu_inst:
-                psu_listener = PSUListener(self.psu_inst, self.psu_lock)
-                psu_listener.disconnected.connect(self.on_device_disconnected)
-                self.device_listeners = [
-                    l for l in self.device_listeners
-                    if not isinstance(l, PSUListener)
-                ]
-                self.device_listeners.append(psu_listener)
-                psu_listener.start()
-                print("[DEVICE MONITOR] PSU listener created fresh")
-
-        # ── ISTJ CONTROLLER listener: reuse if already running, else create fresh ──
-        existing_stm32 = next(
-            (l for l in self.device_listeners if isinstance(l, STM32Listener)),
-            None
-        )
-        if existing_stm32 is not None and existing_stm32.isRunning():
-            existing_stm32.resume()
-            print("[DEVICE MONITOR] ISTJ CONTROLLER listener reused from previous run")
-        elif hasattr(self, "stm32_serial") and self.stm32_serial:
-            mcu_listener = STM32Listener(self.stm32_serial)
-            mcu_listener.disconnected.connect(self.on_device_disconnected)
-            self.device_listeners = [
-                l for l in self.device_listeners
-                if not isinstance(l, STM32Listener)
-            ]
-            self.device_listeners.append(mcu_listener)
-            mcu_listener.start()
-            print("[DEVICE MONITOR] ISTJ CONTROLLER listener created fresh")
-    
+    def _adopt_psu_session(self, handle):
+        """Publish a reconnect replacement to the shared connection owner."""
+        with self.psu_lock:
+            self.psu_inst = handle
+            if self.psu_owner is not None:
+                publish = getattr(self.psu_owner, "publish_psu_session", None)
+                if callable(publish):
+                    publish(handle, "Single Test reconnect")
+                else:
+                    self.psu_owner.psu_inst = handle
 
     def _parse_log_line(self, message: str):
-        """
-        Returns list of (text, color) tuples for rich colorization.
-
-        Rules:
-        - Base text color: off-black #cccccc
-        - Values with units (numbers + unit): green if PASS context, red if FAIL context
-        - ✓ PASS / FAIL flags appended in matching color
-        - ERROR lines handled separately in append_log
-        """
-        OFF_BLACK  = "#cccccc"
-        PASS_GREEN = "#4caf50"
-        FAIL_RED   = "#ef5350"
-
-        # Detect overall pass/fail for this line
-        # Detect overall pass/fail for this line
-        upper = message.upper()
-        is_pass_line = "PASS" in upper or "✅" in upper or "✓" in upper or "SUCCESS" in upper or "SUCCESSFULLY" in upper
-        is_fail_line = "FAIL" in upper or "❌" in upper or "✗" in upper
-
-        # Unit pattern: number followed by a known unit (with optional space)
-        # Unit pattern: number followed by a known unit (with optional space)
-        UNIT_PATTERN = re.compile(
-            r'(?<![a-zA-Z])'                          # not preceded by a letter
-            r'(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*'
-            r'(Vrms|mVrms|uVrms|µVrms|dBrA|dBu|dBm|dB|mVrms|mV|kΩ|GΩ|MΩ|Ω|ohm|kHz|MHz|Hz|ms|µs|us|mA|mW|rpm|°C|°F|%|V|A|s|W)'
-            r'(?=\s|,|;|\.|$|\)|\]|%)',
-            re.IGNORECASE
+        return parse_log_line(
+            message, pass_color="#4caf50", fail_color="#ef5350",
+            default_color="#cccccc",
         )
-
-        # Remove trailing PASS/FAIL text — we'll re-append as flag
-        clean = re.sub(r'\s*(✓\s*PASS|✗\s*FAIL|PASS|FAIL)\s*$', '', message, flags=re.IGNORECASE).rstrip()
-
-        value_color = PASS_GREEN if is_pass_line else (FAIL_RED if is_fail_line else OFF_BLACK)
-
-        parts = []
-        OL_PATTERN = re.compile(r'\bOL\b', re.IGNORECASE)
-
-        # Merge both patterns and sort by position
-        matches = sorted(
-            [(m, "unit") for m in UNIT_PATTERN.finditer(clean)] +
-            [(m, "ol")   for m in OL_PATTERN.finditer(clean)],
-            key=lambda x: x[0].start()
-        )
-
-        last = 0
-        for m, kind in matches:
-            if m.start() > last:
-                parts.append((clean[last:m.start()], OFF_BLACK))
-            parts.append((m.group(0), value_color))
-            last = m.end()
-
-        # Remaining text
-        if last < len(clean):
-            parts.append((clean[last:], OFF_BLACK))
-
-        # Append check flag only if not already present in the message
-        already_has_pass = "✓ PASS" in message or "PASS ✅" in message or "✅" in message
-        already_has_fail = "✗ FAIL" in message or "FAIL ❌" in message or "❌" in message
-
-        if is_pass_line and not already_has_pass:
-            parts.append((" ✓ PASS", PASS_GREEN))
-        elif is_fail_line and not already_has_fail:
-            parts.append((" ✗ FAIL", FAIL_RED))
-
-        return parts if parts else [(message, OFF_BLACK)]
 
     def append_log(self, message: str, error: bool = False):
+        message = str(message)
+        self.logger.log(message, error)
         if getattr(self, "_psu_error_handled", False):
-            # Allow reconnect-related messages through even during PSU error handling
             reconnect_keywords = ("PSU", "🔁", "✅", "⚠", "❌", "Relay", "reconnect", "Restoring")
-            if not any(kw in message for kw in reconnect_keywords):
+            if not any(keyword in message for keyword in reconnect_keywords):
                 return
+        if getattr(self, "_abort_ui_logs_cleared", False):
+            return
+
         timestamp = datetime.now().strftime("%H:%M:%S")
         self.logs_history.append((timestamp, message, error))
 
+        scrollbar_getter = getattr(self.log_text, "verticalScrollBar", None)
+        scrollbar = scrollbar_getter() if callable(scrollbar_getter) else None
+        previous_scroll = scrollbar.value() if scrollbar is not None else 0
+        follow_bottom = scrollbar is None or previous_scroll >= scrollbar.maximum() - 2
         cursor = self.log_text.textCursor()
         cursor.movePosition(cursor.End)
 
@@ -3377,83 +4317,110 @@ class SingleTestScreen(QMainWindow):
             fmt.setForeground(QColor(color))
             cursor.insertText(text, fmt)
 
-        # Timestamp in dim gray
         insert(f"[{timestamp}] ", "#666666")
-
         if error:
-            # Full line in red for errors
             insert(message + "\n", "#ef5350")
         elif message.startswith("==========") and message.endswith("=========="):
-            # Section separator lines in yellow
             insert(message + "\n", "#fbc02d")
         else:
-            # Parse for PASS/FAIL flags and value+unit patterns
-            html_parts = self._parse_log_line(message)
-            for text, color in html_parts:
+            try:
+                parts = self._parse_log_line(message)
+            except Exception as exc:
+                # Render the source message as plain text and keep diagnostics
+                # out of this widget to avoid recursive traceback logging.
+                print(f"[LOG RENDER] Single Test formatting failed: {type(exc).__name__}: {exc}")
+                parts = [(message, "#cccccc")]
+            for text, color in parts:
                 insert(text, color)
             insert("\n", "#cccccc")
 
         self.log_text.setTextCursor(cursor)
-        self.log_text.ensureCursorVisible()
-        self.logger.log(message, error)
+        if scrollbar is not None:
+            scrollbar.setValue(scrollbar.maximum() if follow_bottom else previous_scroll)
 
-        
+    def _inspection_worker_finished_for_generation(self, generation):
+        if generation != getattr(self, "_test_generation", None):
+            _worker_diagnostic(self, f"Ignoring stale test-worker completion for generation {generation}")
+            return
+        self._inspection_worker_finished()
+
     def show_test_completion(self):
-        # 🔴 STOP MONITORING FIRST — before touching PSU
-        # This prevents the monitor thread from seeing a "disconnect"
-        # when we turn off PSU output below
-        self._psu_error_handled = True        # ← block any PSU error callbacks
-        self._disconnect_in_progress = True   # ← block disconnect popup trigger
-        try:
-            self.stop_voltage_monitoring()
-        except Exception:
-            pass
-        # AFTER:
-        try:
-            self.unfreeze_psu_front_panel()
-            self.psu_send_command("*CLS")
-            time.sleep(0.05)
-            self.psu_send_command("SYST:LOC")
-            time.sleep(0.1)
-        except Exception:
-            pass
-        for listener in getattr(self, "device_listeners", []):
-            try:
-                listener.pause()
-            except Exception:
-                pass
-            # 🔴 TURN OFF PSU OUTPUT IMMEDIATELY
-            
-        self._turn_off_psu_channels([1, 2, 3], context="test completion")
-        
-        # ✅ Set disconnect flag AFTER stopping threads so no false trigger
+        if getattr(self, "_abort_request_in_progress", False) or getattr(self, "_exit_pending", False):
+            return
+        if getattr(self, "_completion_cleanup_started", False):
+            return
+        self._completion_cleanup_started = True
+        self._completion_cleanup_callback_handled = False
+        self._completion_cleanup_success = False
+        self._psu_error_handled = True
         self._disconnect_in_progress = True
+        self._psu_shutdown_in_progress = True
+        self._completion_cleanup_thread = CompletionCleanupThread(self)
+        track_worker(self._completion_cleanup_thread, label="SingleTestCompletionCleanup",
+                     screen=self, registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
+        self._completion_cleanup_thread.finished.connect(
+            lambda s=self: (
+                crash_event("SINGLE_TEST_CLEANUP_WORKERS_FINISHED", screen=s,
+                            registry=getattr(s, "instrument_registry", None),
+                            owner=getattr(s, "psu_owner", None)),
+                end_test_run(s, getattr(s, "test_result", None) or "completed",
+                             getattr(s, "instrument_registry", None),
+                             getattr(s, "psu_owner", None)),
+            )
+        )
+        self._completion_cleanup_thread.cleanup_done.connect(self._on_completion_cleanup_done)
+        self._completion_cleanup_thread.start()
 
+    def _on_completion_cleanup_done(self, success, error):
+        if getattr(self, "_completion_cleanup_callback_handled", False):
+            return
+        self._completion_cleanup_callback_handled = True
+        self._completion_cleanup_success = bool(success)
+        if not success:
+            self.log_signal.emit(f"Completion hardware cleanup failed: {error}", True)
+        self._finish_test_completion()
+
+    def _finish_test_completion(self):
         self.test_running = False
+        self._test_lifecycle_active = False
 
-        self.start_btn.setEnabled(True)
+        cleanup_ok = getattr(self, "_completion_cleanup_success", True)
+        self.hardware_safety_status = "PASS" if cleanup_ok else "FAIL"
+        crash_event("SINGLE_TEST_CLEANUP_COMPLETED", screen=self,
+                    mode="Junction Box" if self.is_junction_box_mode() else "Station Box",
+                    registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None),
+                    hardware_safety_status=self.hardware_safety_status)
+        self.start_btn.setEnabled(cleanup_ok)
+        self.back_btn.setEnabled(cleanup_ok)
         
         self.lock_btn.setEnabled(True)       # ← re-enable lock button
         # self.unlock_configuration()
 
-        # ================= WRITE RESULT FIRST =================
-        # if self.overall_test_passed:
-        #     test_result = "PASS"
-        # else:
-        #     test_result = "FAIL"
-        
-        
-        test_result = "FAIL" if has_any_fail_in_report() else "PASS"
-
-        if self.is_junction_box_mode():
-            write_excel("L6", test_result)
-        else:
-            write_excel("J6", test_result)
-        finalize_report()
+        result_cell = "L6" if self.is_junction_box_mode() else "J6"
+        # Persist individual entries first; their saved values are the sole
+        # source for the measurement result. Safety and report I/O stay separate.
+        report_ready = bool(finalize_report())
+        result_read_failed = False
         try:
-            generator_control(self, state="off")  # ensure generator is off at end of test
-        except Exception:
-            pass  # APx may have crashed at end of test — generator off is best-effort only
+            test_result = get_report_test_result() if report_ready else None
+        except Exception as exc:
+            print(f"[REPORT] Saved test-result read failed: {type(exc).__name__}: {exc}")
+            test_result = None
+            result_read_failed = True
+        self.test_result = test_result
+        self.report_finalization_status = "PENDING"
+        if not cleanup_ok:
+            report_ready = False
+            self.report_finalization_status = "BLOCKED_HARDWARE_SAFETY"
+        elif not report_ready or result_read_failed:
+            report_ready = False
+            self.report_finalization_status = "FAILED"
+        elif test_result not in {"PASS", "FAIL"}:
+            report_ready = False
+            self.report_finalization_status = "NO_TEST_RESULT"
+        else:
+            report_ready = bool(write_excel(result_cell, test_result))
+            self.report_finalization_status = "READY" if report_ready else "FAILED"
 
         model_short = self.alhx_combo.currentText().strip().replace("N200 - ", "N200-").replace(" ", "-")
         jbox_short = self.jbox_combo.currentText().strip().replace("N200 - ", "N200-").replace(" ", "-")
@@ -3466,16 +4433,40 @@ class SingleTestScreen(QMainWindow):
         else:
             serial = self.alhx_serial.text().strip().replace(" ", "_") or "UNKNOWN"
             final_name = f"ST_{model_short}_STBX_{serial}_{test_result}_{date_str}_{time_str}"
-        report_path = rename_report(final_name)
+        report_path = rename_report(final_name) if report_ready else None
+        if report_ready and (not report_path or final_name not in Path(report_path).stem):
+            report_ready = False
+            if cleanup_ok:
+                self.report_finalization_status = "FAILED"
 
         # ================= SHOW POPUP ONCE AFTER RESULT WRITTEN =================
         # Single test → save as PDF
-        completion = TestCompletionModal(self, report_path=report_path, save_as_pdf=True, result=test_result)
-        dialog_result = completion.exec_()
+        if report_ready:
+            completion = TestCompletionModal(self, report_path=report_path, save_as_pdf=True, result=test_result)
+            dialog_result = completion.exec_()
+        elif self.report_finalization_status == "NO_TEST_RESULT":
+            QMessageBox.warning(
+                self, "No Final Test Result",
+                "No final measurement result was recorded. No PASS/FAIL report was published.",
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "Hardware Cleanup Incomplete" if not cleanup_ok else "Report Finalization Failed",
+                ("Required hardware cleanup was not verified. The completion report was not published."
+                 if not cleanup_ok else
+                 ("Saved result entries could not be read. No completion report was published."
+                  if result_read_failed else
+                  "The final report could not be saved. No completion report was published.")),
+            )
 
-        # ✅ Clear logs regardless of Save or Close
-        self.log_text.clear()
-        self.logs_history.clear()
+        crash_event("SINGLE_TEST_COMPLETED", screen=self,
+                    mode="Junction Box" if self.is_junction_box_mode() else "Station Box",
+                    registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None),
+                    test_result=self.test_result,
+                    hardware_safety_status=self.hardware_safety_status,
+                    report_finalization_status=self.report_finalization_status)
+
         self._per_test_results = {}
         self.overall_test_passed = True  # reset for next run
         self.channel_ocp_limits.clear()
@@ -3484,6 +4475,7 @@ class SingleTestScreen(QMainWindow):
         self._psu_error_handled = False
         self._disconnect_in_progress = False
         self._reconnect_in_progress = False
+        self._psu_shutdown_in_progress = False
         self.voltage_stop_event.clear()
         self.abort_event.clear()
         self.operator_event.clear()
@@ -3498,7 +4490,15 @@ class SingleTestScreen(QMainWindow):
             except Exception:
                 pass
             self.osc_conn = None   
-        self.log_signal.emit("Logs cleared after test completion.", False)
+        # Unlock the control panel after test completion and cleanup.
+        self.unlock_configuration()
+        self.lock_btn.setEnabled(True)
+        if cleanup_ok:
+            self.logs_history.clear()
+            self.log_text.clear()
+        if not cleanup_ok:
+            self.back_btn.setEnabled(False)
+            self.abort_btn.setEnabled(False)
         
 
 
@@ -3526,6 +4526,12 @@ class SingleTestScreen(QMainWindow):
                 pass
 
     def abort_test(self):
+        if (getattr(self, "_abort_request_in_progress", False)
+                or getattr(self, "_abort_confirmation_open", False)):
+            return
+        disconnect = getattr(self, "_disconnect_cleanup_thread", None)
+        if disconnect is not None and disconnect.isRunning():
+            return
         if not self.test_running:
             popup = OperatorInfoPopup(
                 title="Abort Test",
@@ -3538,43 +4544,51 @@ class SingleTestScreen(QMainWindow):
             )
             popup.exec_()
             return
-
-        # ── Pause the test IMMEDIATELY — before the confirmation popup even
-        # shows — so no other popup can slip in between. Also freeze popup
-        # delivery so nothing already queued pops up while we wait.
-        self._abort_pending_event.clear()
-        self._popup_busy = True
-        hidden_popups = self._hide_popups_for_abort()   # hide any open popup
-
-        confirm = AbortTestConfirmationPopup(self)
-        if confirm.exec_() != QDialog.Accepted:
-            # ── Operator cancelled — resume the test right where it was ──
-            self._popup_busy = False
-            self._abort_pending_event.set()
-            self._restore_hidden_popups(hidden_popups)   # unhide them
-            self._trigger_queue_signal.emit()   # let any queued popup show now
+        completion = getattr(self, "_completion_cleanup_thread", None)
+        if completion is not None and completion.isRunning():
+            self.log_signal.emit("Normal completion cleanup is already running; abort will not start a competing cleanup.", True)
             return
 
-        # ── Operator confirmed — release the popup gate (abort_event now
-        # takes over) and proceed with the real abort ──
-        self._popup_busy = False
-        self._abort_pending_event.set()
+        back_navigation_after_abort = getattr(
+            self, "_back_abort_confirmation_accepted", False,
+        )
+        if back_navigation_after_abort:
+            self._back_navigation_after_abort = True
 
-        # ── 1. Signal abort ──────────────────────────────────────────
+        # Abort Test is an immediate command. Signal workers before dismissing
+        # operator dialogs so a Retry/Continue callback cannot resume hardware
+        # work while the GUI closes the popup.
+        worker = getattr(self, "psu_thread", None) or getattr(self, "init_thread", None)
+        operation = getattr(self, "_active_operation", None) or "test worker operation"
+        print(
+            f"[ABORT] event=ACTIVE_OPERATION_DETECTED worker={type(worker).__name__ if worker else 'none'} "
+            f"operation={operation!r} generation={getattr(self, '_test_generation', 0)}",
+            flush=True,
+        )
+        print(f"[ABORT] event=CANCELLATION_REQUESTED generation={getattr(self, '_test_generation', 0)}", flush=True)
         self.abort_event.set()
+        # From this point the test is terminal from the operator's point of
+        # view. Cleanup and report workers still own their resources, but
+        # ordinary close guards must not mistake them for a running test.
+        self._abort_terminal = True
+        self._abort_close_allowed = False
+        self._abort_request_in_progress = True
+        self.test_running = False
+        self._test_lifecycle_active = False
+        self._abort_confirmation_open = False
+        self._abort_pending_event.set()
+        cancel_inspection = getattr(self, "_cancel_inspection_pause", None)
+        if cancel_inspection:
+            cancel_inspection()
         self._psu_shutdown_in_progress = True   # bail any in-flight reconnect ASAP
         self._reconnect_generation += 1         # orphan any reconnect thread now running
         self.operator_event.set()          # unblock any operator_event.wait()
-
-        # ── Cut PSU outputs immediately — do not wait for worker threads to
-        # unwind or for the operator to click through the save/discard
-        # dialog further down; that can take seconds to minutes.
-        # abort_test_internal() re-confirms this later; this just closes
-        # the gap. Silent — print() only, nothing to the on-screen logs.
-        try:
-            self._safe_shutdown_all_psu_channels(context="abort - immediate")
-        except Exception as e:
-            print(f"[ABORT] Immediate PSU shutdown check failed: {e}")
+        self._popup_busy = False
+        self.start_btn.setEnabled(False)
+        self.abort_btn.setEnabled(False)
+        self.abort_btn.setText("Abort Requested…")
+        self.back_btn.setEnabled(False)
+        self.log_signal.emit("Abort requested — waiting for the active operation to finish safely…", False)
 
         # Drop any test-flow popup still waiting in the queue — once abort
         # begins none of them should appear. Left unclear, closing the
@@ -3586,17 +4600,152 @@ class SingleTestScreen(QMainWindow):
 
         self._force_close_all_dialogs()    # close open operator popups
 
-        # ── 2. Let worker threads exit cleanly first; terminate only as fallback ──
-        self._stop_worker_thread(self.psu_thread, "Test thread")
-        self._stop_worker_thread(self.init_thread, "Init thread")
+        # Subscribe to the actual worker completion signals. The coordinator
+        # waits off-GUI; this queued callback records when pending abort cleanup
+        # can safely proceed and the coordinator then emits its single result.
+        self._launch_abort_wait_coordinator()
 
-        # ── 3. Ask operator: save partial report or discard? ─────────
-        #    (runs on main thread — safe because threads are already dead)
-        self._show_abort_save_dialog()
+    def _connect_abort_worker_completion_signals(self):
+        connected = getattr(self, "_abort_worker_completion_ids", None)
+        if connected is None:
+            connected = self._abort_worker_completion_ids = set()
+        workers = (
+            getattr(self, "init_thread", None),
+            getattr(self, "psu_thread", None),
+            getattr(self, "_disconnect_cleanup_thread", None),
+            getattr(self, "_completion_cleanup_thread", None),
+        )
+        for worker in workers:
+            if worker is None or id(worker) in connected:
+                continue
+            worker.finished.connect(self._on_abort_active_worker_finished)
+            connected.add(id(worker))
+
+    def _launch_abort_wait_coordinator(self):
+        current = getattr(self, "_abort_wait_thread", None)
+        if current is not None and current.isRunning():
+            return
+        self._connect_abort_worker_completion_signals()
+        self._abort_wait_thread = AbortWaitThread(self)
+        track_worker(self._abort_wait_thread, label="SingleTestAbortWait", screen=self,
+                     registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
+        self._abort_wait_thread.workers_stopped.connect(self._on_abort_workers_stopped)
+        self._abort_wait_thread.start()
+
+    def _abort_coordination_workers_stopped(self):
+        for worker in (
+            getattr(self, "init_thread", None),
+            getattr(self, "psu_thread", None),
+            getattr(self, "_disconnect_cleanup_thread", None),
+            getattr(self, "_completion_cleanup_thread", None),
+        ):
+            if worker is not None and worker is not QThread.currentThread() and worker.isRunning():
+                return False
+        return True
+
+    def _on_abort_active_worker_finished(self):
+        if not (getattr(self, "_abort_request_in_progress", False)
+                or getattr(self, "_exit_waiting_for_abort", False)
+                or getattr(self, "_exit_waiting_for_completion", False)):
+            return
+        self._connect_abort_worker_completion_signals()
+        _worker_diagnostic(
+            self,
+            "Worker finished; checking the pending abort coordinator before hardware cleanup.",
+        )
+        if (getattr(self, "_abort_wait_timed_out", False)
+                and self._abort_coordination_workers_stopped()):
+            self._launch_abort_wait_coordinator()
+
+    def _on_abort_workers_stopped(self, success=True, error=""):
+        timeout_is_waiting_for_worker = (
+            not success and "30000 ms waiting for" in str(error)
+        )
+        if timeout_is_waiting_for_worker:
+            worker = getattr(self, "psu_thread", None) or getattr(self, "init_thread", None)
+            _worker_diagnostic(
+                self,
+                f"[ABORT] event=CLEANUP_BLOCKED reason={error!r} "
+                f"worker={type(worker).__name__ if worker else 'none'} "
+                f"operation={getattr(self, '_active_operation', None) or 'unknown'} "
+                f"generation={getattr(self, '_test_generation', 0)}",
+            )
+            from devices.apx_analyzer import apx_active_call_snapshot
+            active_apx_call = apx_active_call_snapshot(self)
+            if (active_apx_call is not None
+                    and active_apx_call.get("test_generation") == getattr(self, "_test_generation", 0)):
+                _worker_diagnostic(
+                    self,
+                    "[ABORT] event=APX_CLEANUP_WAITING_FOR_OWNERSHIP "
+                    f"api_operation={active_apx_call['operation']!r} "
+                    f"worker={active_apx_call['worker']!r} "
+                    f"elapsed_ms={active_apx_call['elapsed_ms']:.1f} "
+                    f"session_generation={active_apx_call['session_generation']} "
+                    f"test_generation={active_apx_call['test_generation']}",
+                )
+            self._abort_wait_timed_out = True
+            for name in ("start_btn", "abort_btn", "back_btn"):
+                button = getattr(self, name, None)
+                if button is not None:
+                    button.setEnabled(False)
+            self.log_signal.emit(
+                "A hardware worker is still stopping; abort cleanup remains pending. "
+                "No PSU, APx, or relay cleanup has started.", False,
+            )
+            if self._abort_coordination_workers_stopped():
+                QTimer.singleShot(0, self._launch_abort_wait_coordinator)
+            return
+
+        if success and getattr(self, "_exit_waiting_for_completion", False):
+            completion = getattr(self, "_completion_cleanup_thread", None)
+            if completion is not None and not getattr(self, "_completion_cleanup_callback_handled", False):
+                result = getattr(completion, "result", None) or (False, "Completion cleanup result unavailable")
+                self._on_completion_cleanup_done(*result)
+            self._exit_waiting_for_completion = False
+            if self._exit_action == "back":
+                if not getattr(self, "_completion_cleanup_success", False):
+                    self._on_exit_finalized("back", False, "Completion cleanup was not verified; safe navigation remains blocked.")
+                else:
+                    self._on_exit_finalized("back", True, "")
+            else:
+                self._start_exit_finalization()
+            return
+        if getattr(self, "_abort_request_in_progress", False):
+            if not success:
+                self._abort_wait_timed_out = True
+                for name in ("start_btn", "abort_btn", "back_btn"):
+                    getattr(self, name).setEnabled(False)
+                self.log_signal.emit(
+                    f"Abort coordinator could not finish safely: {error}. "
+                    "No further hardware cleanup was started.", True,
+                )
+                return
+            self._abort_wait_timed_out = False
+            generation = getattr(self, "_test_generation", 0)
+            _worker_diagnostic(self, f"[ABORT] event=WORKER_FINISHED generation={generation}")
+            _worker_diagnostic(self, f"[ABORT] event=HARDWARE_OWNERSHIP_RELEASED device=PSU generation={generation}")
+            _worker_diagnostic(self, f"[ABORT] event=HARDWARE_OWNERSHIP_RELEASED device=APx generation={generation}")
+            _worker_diagnostic(self, f"[ABORT] event=HARDWARE_OWNERSHIP_RELEASED device=Relay generation={generation}")
+            if (getattr(self, "_exit_pending", False)
+                    and not getattr(self, "_exit_waiting_for_abort", False)):
+                if self._exit_action == "back":
+                    self._on_exit_finalized("back", True, "")
+                else:
+                    self._start_pending_exit_cleanup()
+            else:
+                self._show_abort_save_dialog()
 
     def _show_abort_save_dialog(self):
         # --- build dialog ---
-        dlg = QDialog(self)
+        class _AbortReportDecisionDialog(QDialog):
+            """Do not let X/Escape turn an unresolved report choice into discard."""
+            def reject(dialog_self):
+                return
+
+            def closeEvent(dialog_self, event):
+                event.ignore()
+
+        dlg = _AbortReportDecisionDialog(self)
         dlg.setWindowTitle("Test Aborted")
         dlg.setModal(True)
         dlg.setFixedWidth(420)
@@ -3605,7 +4754,8 @@ class SingleTestScreen(QMainWindow):
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(16)
 
-        icon_label = QLabel("⚠")
+        icon_label = QLabel()
+        icon_label.setPixmap(load_ui_icon("warning.svg").pixmap(36, 36))
         icon_label.setFont(QFont("Arial", 28))
         icon_label.setAlignment(Qt.AlignCenter)
         layout.addWidget(icon_label)
@@ -3628,7 +4778,8 @@ class SingleTestScreen(QMainWindow):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(12)
 
-        save_btn = QPushButton("💾  Save Partial Report")
+        save_btn = QPushButton("Save Partial Report")
+        set_labeled_button_icon(save_btn, "save.svg", "Save Partial Report")
         save_btn.setMinimumHeight(38)
         save_btn.setFont(QFont("Arial", 10, QFont.Bold))
         save_btn.setStyleSheet("""
@@ -3643,7 +4794,8 @@ class SingleTestScreen(QMainWindow):
             QPushButton:pressed { background-color: #0d47a1; }
         """)
 
-        discard_btn = QPushButton("🗑  Discard")
+        discard_btn = QPushButton("Discard")
+        set_labeled_button_icon(discard_btn, "discard.svg", "Discard")
         discard_btn.setMinimumHeight(38)
         discard_btn.setFont(QFont("Arial", 10, QFont.Bold))
         discard_btn.setStyleSheet("""
@@ -3662,7 +4814,8 @@ class SingleTestScreen(QMainWindow):
         btn_row.addWidget(discard_btn)
         layout.addLayout(btn_row)
 
-        self._abort_save_choice = "discard"
+        self._abort_save_choice = None
+        self._abort_report_decision_pending = True
 
         def on_save():
             self._abort_save_choice = "save"
@@ -3677,66 +4830,105 @@ class SingleTestScreen(QMainWindow):
 
         dlg.exec_()   # blocks until user clicks — main thread, no background threads running yet
 
+        # The dialog can only finish via one of its explicit choices. Keep a
+        # defensive guard here so future dialog changes cannot silently turn
+        # a window-manager close into a report discard.
+        if self._abort_save_choice not in ("save", "discard"):
+            self._abort_report_decision_pending = True
+            QTimer.singleShot(0, self._show_abort_save_dialog)
+            return
+        self._abort_report_decision_pending = False
+
         # ── Save report and show TestCompletionModal FIRST ──────────
         if self._abort_save_choice == "save":
-            try:
-                from datetime import datetime as _dt
-
-                result = "FAIL" if has_any_fail_in_report() else "PASS"
-                self._abort_report_result = result
-
-                if self.is_junction_box_mode():
-                    write_excel("L6", result + " (PARTIAL)")
-                else:
-                    write_excel("G4", result + " (PARTIAL)")
-
-                finalize_report()
-
-                model_short = (
-                    self.alhx_combo.currentText().strip()
-                        .replace("N200 - ", "N200-")
-                        .replace(" ", "-")
-                )
-                date_str = _dt.now().strftime("%d%m%Y")
-                time_str = _dt.now().strftime("%H%M")
-
-                if self.is_junction_box_mode():
-                    serial = self.jbox_serial.text().strip().replace(" ", "_") or "UNKNOWN"
-                    final_name = f"ABORT_{model_short}_JNBX_{serial}_{result}_{date_str}_{time_str}"
-                else:
-                    serial = self.alhx_serial.text().strip().replace(" ", "_") or "UNKNOWN"
-                    final_name = f"ABORT_{model_short}_STBX_{serial}_{result}_{date_str}_{time_str}"
-
-                # ✅ rename ONCE only
-                report_path = rename_report(final_name)
-                self.log_signal.emit(f"Partial report saved as: {final_name}", False)
-
-                # ✅ Show TestCompletionModal NOW — before relay reset popup
-                # This runs on main thread, no background thread conflict
-                completion = TestCompletionModal(
-                    self,
-                    report_path=report_path,
-                    save_as_pdf=True,
-                    result=result
-                )
-                completion.exec_()   # user clicks OK/Save here — blocks cleanly
-
-            except Exception as e:
-                self.log_signal.emit(f"Report save failed: {e}", True)
+            model_short = self.alhx_combo.currentText().strip().replace("N200 - ", "N200-").replace(" ", "-")
+            is_jbox = self.is_junction_box_mode()
+            source_serial = self.jbox_serial if is_jbox else self.alhx_serial
+            serial = source_serial.text().strip().replace(" ", "_") or "UNKNOWN"
+            self._abort_report_request = (model_short, is_jbox, serial)
         else:
-            self.log_signal.emit("Partial report discarded.", False)
+            self._abort_report_request = None
+        self._abort_discard_pending = self._abort_save_choice != "save"
+        self._abort_report_finished = False
+        self._abort_report_started_after_cleanup = False
 
-        # ── Start relay reset in background (no popup shown) ──────────
-        # If the abort was triggered by a relay-comms failure (Problems 1/4),
-        # skip set_default_states() — the bus is already unreliable.
+        self._start_abort_cleanup()
+
+    def _on_abort_report_done(self, pdf_path, error):
+        if error:
+            self.log_signal.emit(f"Report save failed: {error}", True)
+            QMessageBox.critical(
+                self, "Partial Report Save Failed",
+                f"The partial Excel report may have been retained, but its PDF was not verified.\n\n{error}",
+            )
+        else:
+            QMessageBox.information(
+                self, "Partial Report Saved",
+                f"The partial PDF report was created and verified:\n{pdf_path}",
+            )
+        self._abort_report_finished = True
+        self._on_abort_finished()
+
+    def _start_abort_cleanup(self):
+        _worker_diagnostic(
+            self, f"[ABORT] event=CLEANUP_STARTED generation={getattr(self, '_test_generation', 0)}",
+        )
         self.log_signal.emit("Stopping test… switching all relays to default state.", False)
         old = getattr(self, "_abort_worker", None)
         if old is not None and old.isRunning():
-            old.wait(5000)                 # never replace a running QThread
-        self._abort_worker = AbortWorkerThread(self, reset_relays=False)
-        self._abort_worker.abort_done.connect(self._on_abort_finished)
+            self.log_signal.emit("Abort cleanup is already running.", True)
+            return
+        self._abort_relay_reset_result = "not_attempted"
+        allow_relay_reset = not getattr(self, "_skip_relay_reset_on_abort", False)
+        self._abort_worker = AbortWorkerThread(
+            self, reset_relays=allow_relay_reset, user_abort_sequence=True,
+        )
+        track_worker(self._abort_worker, label="SingleTestAbortCleanup", screen=self,
+                     registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
+        self._abort_worker.finished.connect(self._on_abort_finished)
         self._abort_worker.start()
 
+
+    def _save_aborted_report(self, model_short, is_jbox, serial):
+        """Finalize recorded measurements once with an ABORTED run status."""
+        if getattr(self, "_abort_report_save_started", False):
+            raise RuntimeError("Partial report export has already been attempted for this abort")
+        self._abort_report_save_started = True
+        date_str = dt.now().strftime("%d%m%Y")
+        time_str = dt.now().strftime("%H%M")
+        if is_jbox:
+            status_cell = "L6"
+            final_name = f"ABORT_{model_short}_JNBX_{serial}_FAIL_ABORTED_{date_str}_{time_str}"
+        else:
+            status_cell = "J6"
+            final_name = f"ABORT_{model_short}_STBX_{serial}_FAIL_ABORTED_{date_str}_{time_str}"
+
+        if write_excel(status_cell, "ABORTED") is False:
+            raise RuntimeError("Could not write ABORTED status to the partial report")
+        if finalize_report() is False:
+            raise RuntimeError("Could not finalize the partial report")
+        candidate_name = final_name
+        suffix = 1
+        while (
+            (TEST_REPORT_OUTPUT_DIR / f"{candidate_name}.xlsx").exists()
+            or (PDF_TEST_REPORTS_DIR / f"{candidate_name}.pdf").exists()
+        ):
+            candidate_name = f"{final_name}_{suffix}"
+            suffix += 1
+
+        report_path = rename_report(candidate_name)
+        if not report_path or candidate_name not in str(report_path):
+            raise RuntimeError("Could not assign the partial report its final filename")
+        report_file = Path(report_path).expanduser().resolve()
+        if not report_file.is_file() or report_file.stat().st_size == 0:
+            raise FileNotFoundError(f"Finalized partial Excel report is missing or empty: {report_file}")
+
+        pdf_path = export_test_report_pdf(report_file)
+        self._abort_report_result = "ABORTED"
+        self._abort_report_path = str(report_file)
+        self._abort_pdf_path = str(pdf_path)
+        self.log_signal.emit(f"Partial PDF report saved: {pdf_path}", False)
+        return str(pdf_path)
 
     def _on_abort_finished(self):
         """
@@ -3745,28 +4937,137 @@ class SingleTestScreen(QMainWindow):
         TestCompletionModal was already shown BEFORE this point.
         No popup is shown for this step anymore.
         """
-        self.log_signal.emit("✓ All relays reset.", False)
+        if getattr(self, "_abort_report_request", None) and not getattr(self, "_abort_report_finished", False):
+            if not getattr(self, "_abort_report_started_after_cleanup", False):
+                self._abort_report_started_after_cleanup = True
+                model_short, is_jbox, serial = self._abort_report_request
+                self._abort_report_thread = AbortReportThread(self, model_short, is_jbox, serial)
+                track_worker(self._abort_report_thread, label="SingleTestAbortReport", screen=self,
+                             registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
+                self._abort_report_thread.report_done.connect(self._on_abort_report_done)
+                self._abort_report_thread.start()
+            return
+        if getattr(self, "_abort_discard_pending", False) and not getattr(self, "_abort_report_finished", False):
+            if discard_active_report():
+                self.log_signal.emit("Partial report discarded.", False)
+            else:
+                self.log_signal.emit("No uncommitted partial report was available to discard.", True)
+            self._abort_report_finished = True
         # ── Clear popup queue so stale PSU popups don't resurface after abort ──
         with self._popup_queue_lock:
             self._popup_queue.clear()
         self._popup_busy = False
-        self.log_text.clear()
+        for channel in (1, 2):
+            channel_ok = getattr(self, "_abort_psu_off_results", {}).get(channel, False)
+            _worker_diagnostic(self, f"PSU CH{channel} OFF {'command sent' if channel_ok else 'command failed'} (final abort state)")
+            if not channel_ok:
+                self.log_signal.emit(f"PSU CH{channel} OFF command failed.", True)
+        apx_ok = getattr(self, "_abort_apx_shutdown_ok", False)
+        _worker_diagnostic(self, "APx generator OFF confirmed; APx session retained" if apx_ok else "APx generator OFF failed; APx session retained")
+        if not apx_ok:
+            self.log_signal.emit("APx generator OFF could not be verified.", True)
+        result_messages = {
+            "success": ("Relay reset successful", False),
+            "failed": ("Relay reset failed", True),
+            "skipped_unsafe_psu": ("Relay reset skipped — a PSU CH1/CH2 OFF command failed", True),
+            "skipped_apx": ("Relay reset skipped — APx generator shutdown failed", True),
+            "skipped_apx_generator_failed": ("Relay reset skipped — APx generator OFF was not confirmed", True),
+            "skipped_unreliable_bus": ("Relay reset skipped — relay communication unavailable", True),
+            "not_attempted": ("Relay reset not attempted", True),
+        }
+        message, is_error = result_messages.get(
+            getattr(self, "_abort_relay_reset_result", "not_attempted"),
+            ("Relay reset not attempted", True),
+        )
+        if is_error:
+            self.log_signal.emit(message, True)
+        else:
+            _worker_diagnostic(self, message)
+        cleanup_ok = (
+            all(getattr(self, "_abort_psu_off_results", {}).get(ch, False) for ch in (1, 2))
+            and getattr(self, "_abort_apx_shutdown_ok", False)
+            and getattr(self, "_abort_relay_reset_result", "") == "success"
+            and not getattr(getattr(self, "_abort_worker", None), "error", None)
+        )
+        _worker_diagnostic(
+            self, f"[ABORT] event=CLEANUP_COMPLETED status={'SUCCESS' if cleanup_ok else 'INCOMPLETE'} "
+            f"generation={getattr(self, '_test_generation', 0)}",
+        )
+        if getattr(self, "_exit_pending", False):
+            self._back_navigation_after_abort = False
+            error = getattr(getattr(self, "_abort_worker", None), "error", None)
+            if (error or (getattr(self, "_exit_cleanup_started", False)
+                          and not getattr(self, "_abort_shutdown_all_ok", False))):
+                self._on_exit_finalized(
+                    self._exit_action, False, error or "PSU shutdown did not verify."
+                )
+            else:
+                self._start_exit_finalization()
+            return
+        self._abort_request_in_progress = False
+        if not cleanup_ok:
+            self._back_navigation_after_abort = False
+            for name in ("start_btn", "back_btn", "abort_btn"):
+                button = getattr(self, name, None)
+                if button is not None:
+                    button.setEnabled(False)
+            self.log_signal.emit(
+                "Cleanup is incomplete. Start remains disabled until PSU CH1/CH2 OFF commands succeed, "
+                "APx generator OFF is sent, and relay reset is acknowledged. Hardware actions remain disabled.", True,
+            )
+            return
+        # Keep the terminal guard through cleanup; clear it only after the
+        # hardware cleanup and report decision have completed successfully.
+        self._abort_terminal = False
+        latency_logger = getattr(self, "_log_start_latency", None)
+        if callable(latency_logger):
+            latency_logger("CLEANUP_OWNERSHIP_RELEASED")
+        if getattr(self, "_back_navigation_after_abort", False):
+            self._back_navigation_after_abort = False
+            self._exit_action = "back"
+            self._exit_navigation_emitted = False
+            self._on_exit_finalized("back", True, "")
+            return
+        if hasattr(self, "back_btn"):
+            self.back_btn.setEnabled(True)
+        if hasattr(self, "abort_btn"):
+            self.abort_btn.setEnabled(True)
+            self.abort_btn.setText("Abort Test")
+        if hasattr(self, "start_btn"):
+            self.start_btn.setEnabled(True)
+        _worker_diagnostic(self, "Abort UI and device state finalization completed")
+        self._test_lifecycle_active = False
+        self._abort_close_allowed = True
+        # Cleanup/report diagnostics have been emitted and persisted. Suppress
+        # late queued UI logs, then clear the screen history as the final step.
+        self._abort_ui_logs_cleared = True
         self.logs_history.clear()
-        self.log_signal.emit("Logs cleared after abort.", False)
+        self.log_text.clear()
 
     def channel_2_off(self):
         try:
-            self.psu_send_command("INST:NSEL 2")
+            if not self._ensure_psu_channel_off(2):
+                raise RuntimeError("CH2 OFF was not verified")
             time.sleep(0.5)
-            self.psu_send_command("OUTP OFF")
-            time.sleep(0.5)
-            self.log_signal.emit("Channel 2 turned OFF", False)
+            _psu_terminal_log("CH2 OUTPUT OFF")
         except Exception as e:
-            self.log_signal.emit(f"Failed to turn off Channel 2: {e}", True)
+            _worker_diagnostic(self, f"Failed to turn off Channel 2: {type(e).__name__}: {e}")
+            self.log_signal.emit("PSU CH2 OFF failed. See terminal diagnostics.", True)
             
             
-    def abort_test_internal(self, reset_relays=True):
+    def abort_test_internal(self, reset_relays=True, user_abort_sequence=False,
+                            preserve_report=False):
         """Forcefully abort running test + cleanup"""
+
+        if user_abort_sequence and getattr(self, "_user_abort_cleanup_done", False):
+            return
+        if getattr(self, "_user_abort_cleanup_active", False) and not user_abort_sequence:
+            # set_default_states() can escalate into this method after relay
+            # communication fails. The active confirmed-abort cleanup owns
+            # shutdown/reporting already; do not start a nested all-channel pass.
+            return
+        if user_abort_sequence:
+            self._user_abort_cleanup_active = True
 
         # ⚠️ DO NOT call _force_close_all_dialogs here — this runs on a background
         # thread during abort. Dialog closing must happen on the main thread only.
@@ -3774,13 +5075,67 @@ class SingleTestScreen(QMainWindow):
 
         self._psu_shutdown_in_progress = True
         self._reconnect_generation += 1
-        try:
-            generator_control(self, state="off")
-        except Exception:
-            pass  # APx crash during abort cleanup — safe to ignore
-        # 🔴 TURN OFF PSU OUTPUT IMMEDIATELY — authoritative path, rediscovers
-        # the PSU if psu_inst is stale/None rather than silently skipping.
-        self._safe_shutdown_all_psu_channels(context="abort")
+        self.abort_event.set()          # make sure the test thread actually unwinds
+        cancel_inspection = getattr(self, "_cancel_inspection_pause", None)
+        if cancel_inspection:
+            cancel_inspection()
+
+        # Keep the PSU cleanup order consistent with Full Test: active
+        # initialization/test workers must leave instrument calls before the
+        # final OFF commands and readbacks begin.
+        wait_for_worker(self.psu_thread, "PSU automation worker before abort cleanup")
+        wait_for_worker(self.init_thread, "initialization worker before abort cleanup")
+
+        if user_abort_sequence:
+            _worker_diagnostic(self, "Confirmed-abort PSU shutdown stage started")
+            psu_safe = self._abort_shutdown_psu_ch1_ch2(
+                "confirmed abort", command_off=True, verify_output=False,
+            )
+            _worker_diagnostic(self, f"Confirmed-abort CH1/CH2 OFF commands {'sent' if psu_safe else 'had failures'} "
+                               f"(write_success={psu_safe})")
+            apx_safe = _turn_off_apx_generator_for_cleanup(self, "confirmed abort")
+            self._abort_apx_shutdown_ok = apx_safe
+            relay_ok = False
+            if not psu_safe:
+                self._abort_relay_reset_result = "skipped_unsafe_psu"
+                _worker_diagnostic(self,
+                    "[RELAY RESET] Skipped: one or more PSU CH1/CH2 OFF command writes failed."
+                )
+            elif not apx_safe:
+                self._abort_relay_reset_result = "skipped_apx_generator_failed"
+                _worker_diagnostic(self,
+                    "[RELAY RESET] Skipped: APx generator OFF was not confirmed; "
+                    "relay reset preconditions are not verified."
+                )
+            elif getattr(self, "_skip_relay_reset_on_abort", False):
+                self._abort_relay_reset_result = "skipped_unreliable_bus"
+                _worker_diagnostic(self, "[RELAY RESET] Skipped: relay communication unavailable.")
+            elif reset_relays:
+                _worker_diagnostic(
+                    self,
+                    f"[ABORT] event=NEXT_CLEANUP_STAGE_STARTED stage=relay_reset generation={getattr(self, '_test_generation', 0)}",
+                )
+                relay_ok = _reset_relays_with_diagnostics(self, "confirmed abort")
+                self._abort_relay_reset_result = "success" if relay_ok else "failed"
+            else:
+                self._abort_relay_reset_result = "skipped_unreliable_bus"
+        else:
+            self._abort_shutdown_all_ok = self._safe_shutdown_test_channels(
+                context="abort" if not preserve_report else "pending exit"
+            )
+            apx_safe = _turn_off_apx_generator_for_cleanup(self, "abort cleanup")
+            if reset_relays and self._abort_shutdown_all_ok and apx_safe:
+                relay_ok = _reset_relays_with_diagnostics(self, "abort cleanup")
+                self._abort_relay_reset_result = "success" if relay_ok else "failed"
+            elif reset_relays:
+                self._abort_relay_reset_result = (
+                    "skipped_unsafe_psu" if not self._abort_shutdown_all_ok
+                    else "skipped_apx_generator_failed"
+                )
+                _worker_diagnostic(self,
+                    "[RELAY RESET] Skipped: PSU CH1/CH2 OFF or APx generator OFF "
+                    "was not verified; relay reset preconditions are not verified."
+                )
 
         # ← ADD HERE
         try:
@@ -3795,25 +5150,13 @@ class SingleTestScreen(QMainWindow):
             time.sleep(0.1)
         except Exception:
             pass
-        # 🔥 SAVE REPORT
-        try:
-            finalize_report()
-            if getattr(self, "_abort_save_choice", "save") == "save":
-                self.log_signal.emit("Report saved successfully", False)
-        except Exception as e:
-            self.log_signal.emit(f"Report save failed: {e}", True)
-
-        # 🔴 RESET RELAYS
-        if reset_relays:
-            try:
-                self.log_signal.emit("Switching all relays to default state...", True)
-                if STM32RelayController.send_with_retry(STM32RelayController.set_default_states):
-                    self.log_signal.emit("✓ All relays successfully set to default state", False)
-                else:
-                    self.log_signal.emit("WARNING: Some relays may not have reset to default", True)
-            except Exception as e:
-                self.log_signal.emit(f"Relay reset failed during abort: {e}", True)
+        if not user_abort_sequence and not preserve_report:
+            if not discard_active_report():
+                self.log_signal.emit(
+                    "No uncommitted report was available to discard during abort cleanup.", True
+                )
                 
+        remove_relay_hooks()
         remove_tuning_hooks()
         RelayStateTracker.clear()
         self.channel_ocp_limits.clear()
@@ -3829,13 +5172,6 @@ class SingleTestScreen(QMainWindow):
             self.stop_voltage_monitoring()
         except Exception:
             pass
-
-        for listener in getattr(self, "device_listeners", []):
-            try:
-                listener.pause()
-            except Exception:
-                pass
-
         self.ui_reset_after_abort_signal.emit()   # widgets touched on the GUI thread only
         self._disconnect_done = False
         self._psu_error_handled = False
@@ -3843,6 +5179,9 @@ class SingleTestScreen(QMainWindow):
         self._reconnect_in_progress = False
         self._reconnect_event.clear()          
         self._awaiting_reconnect_ack = False   
+        if user_abort_sequence:
+            self._user_abort_cleanup_done = True
+        self._user_abort_cleanup_active = False
 
         self.log_signal.emit("✗ Test aborted by user", True)
 
@@ -3871,21 +5210,17 @@ class SingleTestScreen(QMainWindow):
         already be raising TEST_ABORTED_BY_USER and unwinding on its own —
         which properly releases psu_lock via its `with` block.
 
-        terminate() is a last resort: it's an OS-level kill that bypasses
-        Python's exception unwinding entirely, so if the thread is killed
-        mid `with self.psu_lock:` the lock never gets released and every
-        subsequent PSU command (including our own abort cleanup) hangs forever.
+        Never terminate a thread: it may be inside a VISA/APx call or hold a
+        hardware lock. Leave it alive until its operation returns.
         """
         if thread is None or not thread.isRunning():
             return
         if thread.wait(graceful_ms):
             print(f"[{label}] Test paused.")
             return
-        self.log_signal.emit(f"{label} did not stop in time — forcing stop.", True)
-        thread.terminate()
-        thread.wait(force_ms)
-        self._reset_psu_lock_if_stuck()
-        STM32RelayController.reset_bus_lock_if_stuck()
+        self.log_signal.emit(f"{label} is still finishing its current instrument call.", True)
+        if thread not in _ORPHAN_THREADS:
+            _ORPHAN_THREADS.append(thread)
 
     def _reset_psu_lock_if_stuck(self):
         """
@@ -3894,6 +5229,8 @@ class SingleTestScreen(QMainWindow):
         outside, so if it's still locked, swap in a fresh one rather than
         let every future PSU command hang forever.
         """
+        if self.psu_owner is not None:
+            return
         try:
             if self.psu_lock.locked():
                 self.log_signal.emit(
@@ -3903,161 +5240,224 @@ class SingleTestScreen(QMainWindow):
         except Exception:
             pass
 
-    def on_device_disconnected(self, device: DeviceType, message: str):
-        if self._disconnect_in_progress:
+    def _has_active_background_workers(self):
+        reconnect_lock = getattr(self, "_reconnect_lock", None)
+        try:
+            if reconnect_lock is not None and reconnect_lock.locked():
+                return True
+        except Exception:
+            pass
+        workers = [
+            getattr(self, name, None) for name in (
+                "init_thread", "psu_thread", "voltage_monitor_thread",
+                "_abort_wait_thread", "_abort_report_thread", "_abort_worker",
+                "_exit_finalize_thread",
+            )
+        ]
+        for worker in workers:
+            try:
+                if worker is not None and worker.isRunning():
+                    return True
+            except RuntimeError:
+                continue
+        return False
+
+    def _begin_pending_exit(self, action):
+        if getattr(self, "_safe_to_close", False):
             return
-        if getattr(self, "_reconnect_in_progress", False):
-            return
-        if getattr(self, "_psu_error_handled", False):
+        if getattr(self, "_exit_pending", False):
+            if action == "close":
+                self._exit_action = "close"
             return
 
-        lock = getattr(self, "_reconnect_lock", None)
-        if lock is not None and not lock.acquire(blocking=False):
-            print("[DISCONNECT HANDLER] Reconnect lock held — skipping")
-            return
-        if lock is not None:
-            lock.release()
+        self._exit_pending = True
+        self._exit_action = action
+        self._exit_navigation_emitted = False
+        completion = getattr(self, "_completion_cleanup_thread", None)
+        self._exit_waiting_for_completion = bool(
+            completion is not None and completion.isRunning()
+            and not getattr(self, "_completion_cleanup_callback_handled", False)
+        )
+        self._exit_cleanup_started = False
+        self._exit_finalizer_started = False
+        self._exit_waiting_for_abort = bool(
+            getattr(self, "_abort_request_in_progress", False)
+        )
 
-        if device == DeviceType.PSU:
-            if getattr(self, "_disconnect_in_progress", False):
-                return
-            self._psu_error_handled = True
-            import threading
-            threading.Thread(
-                target=self._background_reconnect,
-                daemon=True,
-                name="PSU-reconnect-listener"
-            ).start()
+        if self._exit_waiting_for_abort:
             return
 
-        # Non-PSU device (e.g. ISTJ CONTROLLER) — hard abort
-        self._disconnect_in_progress = True
+        self._abort_request_in_progress = True
+        self.abort_event.set()
+        self._abort_pending_event.set()
+        self.operator_event.set()
+        self._psu_ready_event.set()
+        self._reconnect_event.set()
+        cancel_inspection = getattr(self, "_cancel_inspection_pause", None)
+        if cancel_inspection:
+            cancel_inspection()
         self._psu_shutdown_in_progress = True
         self._reconnect_generation += 1
-        self.abort_test_internal(reset_relays=False)   # abort_test_internal now performs
-                                                          # the authoritative PSU shutdown itself
-        try:
-            self.operator_event.set()
-        except Exception:
-            pass
-        self.stop_voltage_monitoring()
-        # Belt-and-suspenders: abort_test_internal already shut all channels off,
-        # but confirm explicitly in case this handler races ahead of it.
-        self._safe_shutdown_all_psu_channels(context="device disconnect")
-        for listener in self.device_listeners:
-            listener.stop()
-            listener.wait()
+        self.start_btn.setEnabled(False)
+        self.abort_btn.setEnabled(False)
+        self.back_btn.setEnabled(False)
+        self.log_signal.emit("Stopping test safely before leaving this screen…", False)
+        with self._popup_queue_lock:
+            self._popup_queue.clear()
         self._force_close_all_dialogs()
-        from PyQt5.QtWidgets import QMessageBox
-        msg = QMessageBox(self)
-        msg.setIcon(QMessageBox.Critical)
-        msg.setWindowTitle(f"{device.value} Disconnected")
-        msg.setText(f"{message}\nTest aborted.\nReturning to connection screen…")
-        msg.setStandardButtons(QMessageBox.Ok)
-        msg.buttonClicked.connect(
-            lambda _: (
-                self.return_to_connection.emit(),
-                QTimer.singleShot(100, self.close),
-            )
-        )
-        msg.exec_()
 
+        self._abort_wait_thread = AbortWaitThread(self)
+        track_worker(self._abort_wait_thread, label="SingleTestPendingExitWait", screen=self,
+                     registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
+        self._abort_wait_thread.workers_stopped.connect(self._on_abort_workers_stopped)
+        self._abort_wait_thread.start()
+
+    def _start_pending_exit_cleanup(self):
+        if not getattr(self, "_exit_pending", False):
+            return
+        if getattr(self, "_exit_waiting_for_completion", False):
+            return
+        if getattr(self, "_completion_cleanup_callback_handled", False):
+            if self._exit_action == "back":
+                if not getattr(self, "_completion_cleanup_success", False):
+                    self._on_exit_finalized("back", False, "Completion cleanup was not verified; safe navigation remains blocked.")
+                else:
+                    self._on_exit_finalized("back", True, "")
+            else:
+                self._start_exit_finalization()
+            return
+        if getattr(self, "_exit_action", None) == "back":
+            # Back is navigation after workers have stopped; it does not own
+            # PSU-output shutdown or a relay sweep.
+            self._exit_waiting_for_abort = False
+            self._exit_cleanup_started = False
+            self._abort_request_in_progress = False
+            self._on_exit_finalized("back", True, "")
+            return
+        old = getattr(self, "_abort_worker", None)
+        try:
+            if old is not None and old.isRunning():
+                return
+        except RuntimeError:
+            pass
+        self._exit_waiting_for_abort = False
+        self._exit_cleanup_started = True
+        self._abort_worker = AbortWorkerThread(
+            self, reset_relays=False, user_abort_sequence=False,
+            preserve_report=True,
+        )
+        track_worker(self._abort_worker, label="SingleTestPendingExitCleanup", screen=self,
+                     registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
+        self._abort_worker.finished.connect(self._on_abort_finished)
+        self._abort_worker.start()
+
+    def _start_exit_finalization(self):
+        if getattr(self, "_exit_action", None) == "back":
+            self._on_exit_finalized("back", True, "")
+            return
+        action = self._exit_action
+        if getattr(self, "_exit_finalizer_started", False):
+            return
+        if action == "back" and getattr(self, "_exit_waiting_for_abort", False):
+            if getattr(self, "_abort_relay_reset_result", "") in {
+                "failed", "skipped_unsafe_psu", "skipped_apx",
+            }:
+                self._on_exit_finalized(
+                    action, False, "The existing abort cleanup reported an unsafe hardware state."
+                )
+                return
+        self._exit_finalizer_started = True
+        self._exit_finalize_thread = ExitFinalizeThread(self, action)
+        track_worker(self._exit_finalize_thread, label="SingleTestExitFinalize", screen=self,
+                     registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None))
+        self._exit_finalize_thread.finished.connect(self._on_exit_finalize_thread_finished)
+        self._exit_finalize_thread.start()
+
+    def _on_exit_finalize_thread_finished(self):
+        result = getattr(self._exit_finalize_thread, "result", None)
+        if result:
+            self._on_exit_finalized(*result)
+
+    def _on_exit_finalized(self, action, success, error):
+        if (success and action == "back"
+                and getattr(self, "_exit_navigation_emitted", False)):
+            return
+        if not success:
+            self._exit_pending = False
+            self._exit_cleanup_started = False
+            self._exit_finalizer_started = False
+            self._close_cleanup_failed = True
+            self._abort_request_in_progress = False
+            self.start_btn.setEnabled(True)
+            self.abort_btn.setEnabled(True)
+            self.abort_btn.setText("Abort Test")
+            self.back_btn.setEnabled(True)
+            QMessageBox.critical(
+                self, "Shutdown Not Verified",
+                f"The screen remains open because safe shutdown could not be verified.\n\n{error}\n\n"
+                "Resolve the hardware issue and retry closing or navigating away.",
+            )
+            return
+
+        if action != self._exit_action:
+            self._exit_finalizer_started = False
+            self._start_exit_finalization()
+            return
+        self._exit_pending = False
+        self._exit_cleanup_started = False
+        self._exit_finalizer_started = False
+        self._exit_waiting_for_abort = False
+        self._exit_waiting_for_completion = False
+        self._close_cleanup_failed = False
+        self._abort_request_in_progress = False
+        if action == "close":
+            self._safe_to_close = True
+            self.close()
+        else:
+            self._exit_navigation_emitted = True
+            previous_screen = getattr(self, "previous_screen", None)
+            app = QApplication.instance()
+            if is_live_widget(previous_screen):
+                self.return_to_test_selection.emit()
+                # The parent signal is the normal route. Fall back through the
+                # centralized navigator if its receiver is missing or stale.
+                if (getattr(app, "current_screen", None) is self
+                        or not previous_screen.isVisible()):
+                    navigate_screen(self, previous_screen)
+            else:
+                show_selection = getattr(app, "show_test_selection", None)
+                if callable(show_selection):
+                    show_selection(source_screen=self)
 
     def closeEvent(self, event):
-        # ─────────────────────────────────────────────────────────────────
-        # Close directly — no confirmation popup. If a test is running,
-        # abort it, turn every PSU channel off, then close the window.
-        # ─────────────────────────────────────────────────────────────────
-        if self.test_running:
+        abort_event = getattr(self, "abort_event", None)
+        if (getattr(self, "_abort_terminal", False)
+                or getattr(self, "_abort_request_in_progress", False)
+                or (abort_event is not None and abort_event.is_set())):
+            event.accept()
+            return
+        if (not self.test_running
+                and not getattr(self, "_test_lifecycle_active", False)
+                and getattr(self, "_completion_cleanup_callback_handled", False)):
+            event.accept()
+            return
+        if (getattr(self, "_abort_close_allowed", False)
+                and getattr(self, "_user_abort_cleanup_done", False)
+                and not getattr(self, "_user_abort_cleanup_active", False)):
+            event.accept()
+            return
+        startup = getattr(self, "_startup_preparation_thread", None)
+        if startup is not None and startup.isRunning():
+            self._startup_close_pending = True
             self.abort_event.set()
-            self._psu_shutdown_in_progress = True   # stop any live reconnect NOW
-            self._reconnect_generation += 1
-            self.operator_event.set()
-
-            try:
-                self._safe_shutdown_all_psu_channels(context="window close - immediate")
-            except Exception as e:
-                print(f"[CLOSE] Immediate PSU shutdown check failed: {e}")
-
-            self._force_close_all_dialogs()
-
-            self._stop_worker_thread(self.psu_thread, "Test thread")
-            self._stop_worker_thread(self.init_thread, "Init thread")
-
-            try:
-                self.abort_test_internal(reset_relays=False)
-            except Exception:
-                pass
-
-        # ── Normal close cleanup ───────────────────────────────
-        try:
-            if self.voltage_monitor_thread:
-                self.stop_voltage_monitoring()
-
-            for listener in getattr(self, "device_listeners", []):
-                listener.stop()
-                listener.wait()
-
-        except Exception:
-            pass
-
-        # ── Turn off ALL PSU channels before closing ─────────────────────
-        # Mirrors show_test_completion so channels are off whether or not
-        # the user clicked Abort first.
-        
-        self._safe_shutdown_all_psu_channels(context="window close")
-        
-        try:
-            app_instance = QApplication.instance()
-            if hasattr(app_instance, "_trigger_psu_shutdown"):
-                app_instance._trigger_psu_shutdown(existing_psu=self.psu_inst)
-            # Do NOT set self.psu_inst = None here; let the hook own lifetime.
-        except Exception:
-            pass
-
-        # ── Close APx500 completely (kills generator + exits the app) ────
-        try:
-            close_apx()
-        except Exception as e:
-            print(f"[CLOSE] APx close failed: {e}")
-
-        event.accept()
-
-    def _on_close_abort_finished(self):
-        """
-        Called on the main thread once AbortWorkerThread completes.
-        Relays have settled → safe to close the window now.
-        """
-        # Close the "please wait" popup
-        try:
-            if hasattr(self, "_close_popup") and self._close_popup is not None:
-                self._close_popup.close()
-                self._close_popup = None
-        except Exception:
-            pass
-
-        # Stop remaining background resources
-        try:
-            if self.voltage_monitor_thread:
-                self.stop_voltage_monitoring()
-
-            for listener in getattr(self, "device_listeners", []):
-                listener.stop()
-                listener.wait()
-        except Exception:
-            pass
-
-        # ── Final belt-and-suspenders PSU shutdown right before the window
-        # actually closes — covers the case where a worker thread had to be
-        # force-terminate()'d mid PSU-command. print() only, no log_signal:
-        # the log widget is being torn down and nothing needs to show
-        # on-screen at this point.
-        try:
-            self._safe_shutdown_all_psu_channels(context="force close - final cleanup")
-        except Exception as e:
-            print(f"[FORCE CLOSE] Final PSU shutdown check failed: {e}")
-
-        self.close()
+            event.ignore()
+            self.log_signal.emit("Cancelling startup preparation before closing this screen.", False)
+            return
+        if getattr(self, "_safe_to_close", False):
+            event.accept()
+            return
+        event.ignore()
+        self._begin_pending_exit("close")
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)

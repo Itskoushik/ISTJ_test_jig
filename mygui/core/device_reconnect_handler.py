@@ -55,7 +55,15 @@ def _reconnect_oscilloscope(screen):
 
     while True:
         conn = OscilloscopeConnection()
-        if conn.discover_and_connect():
+        connected = conn.discover_and_connect()
+        if screen.abort_event.is_set():
+            if connected:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            break
+        if connected:
             screen.osc_conn = conn
             screen.log_signal.emit("✅ Oscilloscope reconnected.", False)
             _restart_listener(screen, OscilloscopeListener, lambda: conn.instrument)
@@ -76,7 +84,12 @@ def _reconnect_oscilloscope(screen):
             None, "ok", None,
             callback=lambda result, popup: ev.set()
         )
-        ev.wait()
+        # The popup may still be queued when Abort clears the screen's queue.
+        # Poll the shared abort flag so a dropped popup cannot strand this
+        # daemon reconnect worker forever.
+        while not ev.wait(0.1):
+            if screen.abort_event.is_set():
+                break
 
         if screen.abort_event.is_set():
             screen.log_signal.emit("❌ Oscilloscope reconnect abandoned (test aborted).", True)

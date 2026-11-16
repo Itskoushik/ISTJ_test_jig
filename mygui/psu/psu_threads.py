@@ -6,9 +6,13 @@ class VoltageMonitorThread(QThread):
     voltage_signal = pyqtSignal(float, float)
     error_signal = pyqtSignal(str)
 
-    def __init__(self, psu_send_command, stop_event: Event, channel: int = 1, parent=None):
+    def __init__(self, psu_send_command, stop_event: Event, channel: int = 1,
+                 psu_transaction=None, parent=None):
         super().__init__(parent)
         self.psu_send_command = psu_send_command
+        if not callable(psu_transaction):
+            raise ValueError("VoltageMonitorThread requires a shared PSU transaction callback")
+        self.psu_transaction = psu_transaction
         self.stop_event = stop_event
         self.channel = channel
         self.poll_interval = 2.0
@@ -41,17 +45,16 @@ class VoltageMonitorThread(QThread):
 
                 ch = self.channel  # snapshot — may change mid-loop via set_channel()
 
-                # Select channel (write command — returns "", never None unless exception)
-                # critical=False: a slow/failed reading here is just this poll cycle
-                # missing a value — it must NEVER be mistaken for a real PSU
-                # disconnect or trigger the popup-driven reconnect flow.
-                self.psu_send_command(f"INST:NSEL {ch}", critical=False)
-
-                if not self._running or self.stop_event.is_set():
-                    break
-
-                v_raw = self.psu_send_command("MEAS:VOLT?", critical=False)
-                c_raw = self.psu_send_command("MEAS:CURR?", critical=False)
+                # Selection and both measurements must share one authoritative
+                # transaction; no split-command compatibility fallback.
+                try:
+                    v_raw, c_raw = self.psu_transaction(
+                        lambda inst: self._read_selected_channel(inst, ch)
+                    )
+                except Exception:
+                    # A failed poll is a missing sample and does not trigger
+                    # the operator-driven reconnect path.
+                    v_raw = c_raw = ""
 
                 voltage = self.safe_float(v_raw)
                 current = self.safe_float(c_raw)
@@ -79,3 +82,8 @@ class VoltageMonitorThread(QThread):
 
         finally:
             self._running = False
+
+    @staticmethod
+    def _read_selected_channel(inst, channel):
+        inst.write(f"INST:NSEL {channel}")
+        return inst.query("MEAS:VOLT?"), inst.query("MEAS:CURR?")

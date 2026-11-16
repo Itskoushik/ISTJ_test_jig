@@ -59,7 +59,7 @@ def run_norm(screen):
 
     QApplication.processEvents()
     time.sleep(0.5)
-    generator_control(screen, level="1.0 mVrms", frequency=1000,gen_scale=9.3)
+    generator_control(screen, level="1.0 mVrms", frequency=1000,gen_scale=9.03)
     time.sleep(0.9)
     data=read_apx_meter(screen,min_v=11.2,max_v=11.8)
     if data:
@@ -239,7 +239,7 @@ def run_stby(screen):
 
     QApplication.processEvents()
     time.sleep(0.5)
-    generator_control(screen, level="1.0 mVrms", frequency=1000,gen_scale=9.3)
+    generator_control(screen, level="1.0 mVrms", frequency=1000,gen_scale=9.03)
     time.sleep(0.9)
     data=read_apx_meter(screen,min_v=11.2,max_v=11.8)
     if data:

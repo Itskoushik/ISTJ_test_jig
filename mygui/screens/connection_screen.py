@@ -7,6 +7,7 @@ from core.logger import Logger, export_logs_to_pdf
 from core.paths import RESOURCES_DIR, LOGS_DIR, LOGS_PDF_DIR
 from screens.full_test_screen import *
 from core.screen_utils import sp, responsive_size, responsive_geometry
+from core.crash_diagnostics import event as crash_event, track_worker
 
 
 
@@ -16,10 +17,16 @@ class ConnectionScreen(QMainWindow):
     test_selection_requested = pyqtSignal()
     logout_requested = pyqtSignal()
 
-    def __init__(self, user_name, user_id):
+    def __init__(self, user_name, user_id, instrument_registry=None):
         super().__init__()
         self.user_name = user_name
         self.user_id = user_id
+        self.instrument_registry = instrument_registry
+        _diagnostic_screen_id = hex(id(self))
+        self.destroyed.connect(
+            lambda _obj=None, sid=_diagnostic_screen_id:
+                crash_event("SCREEN_DESTROYED", screen_kind="ConnectionScreen", screen_id=sid)
+        )
         self.logger = Logger(LOGS_DIR / f"connection_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
         # Stores logs only for the latest CONNECT click (not retries)
         self.detailed_logger = Logger()
@@ -361,8 +368,12 @@ class ConnectionScreen(QMainWindow):
 
     def start_actual_connection(self):
         if self.worker:
+            crash_event("CONNECTION_WORKER_REPLACEMENT_REQUESTED", screen=self,
+                        registry=self.instrument_registry)
             self.worker.reset()
-        self.worker = ConnectionWorker()
+        self.worker = ConnectionWorker(self.instrument_registry)
+        track_worker(self.worker, label="ConnectionWorker", screen=self,
+                     registry=self.instrument_registry)
         self.worker.log_signal.connect(self.append_log)
         self.worker.connection_complete.connect(self.on_connection_complete)
         self.worker.start()

@@ -112,7 +112,7 @@ mygui/
 │   ├── station_box.py
 │   └── lru_selection.py
 │
-├── tests/                         # Individual hardware test modules
+├── tests/                         # Runtime hardware test procedures
 │   ├── lighting_test.py
 │   ├── microphone_audio.py
 │   ├── phones_audio.py
@@ -121,7 +121,14 @@ mygui/
 │   ├── voltage_measurement.py
 │   ├── transient.py
 │   ├── vos_delay.py
-│   └── ...
+│   ├── ...                         # Other runtime test procedures
+│   └── __init__.py
+│
+├── tests/unit_test/                # Hardware-free unit/regression tests
+│   ├── __init__.py
+│   ├── README.md
+│   ├── test_instrument_registry.py
+│   └── test_psu_scpi_regression.py
 │
 ├── workers/                       # Background thread workers
 │   └── connection_worker.py
@@ -253,6 +260,13 @@ The `tests/` directory contains modular, independently runnable test scripts:
 | `user_primary_tx_ptt.py` | TX PTT functionality test |
 | `user_transmit_tx_output.py` | Transmit output level test |
 | `user_recieve_rx_select.py` | RX select functionality test |
+
+Automated unit and regression tests are kept separately in `tests/unit_test/`.
+Run them from the project root with:
+
+```powershell
+.\Scripts\python.exe -m unittest discover -s tests\unit_test -t . -v
+```
 
 ---
 

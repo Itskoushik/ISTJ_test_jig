@@ -8,6 +8,32 @@ import core.dmm_reader as _dmm_module
 from devices.power_supply import check_current_ch3
 from core.oscilloscope_helper import set_ch1_ch2_scale_10v
 from core.test_abort import TestAbortRequested
+import math
+
+
+def _read_ch3_current(screen, relay_name: str, phase: str):
+    """Read and log one explicit CH3 measurement; errors stay distinct from 0 A."""
+    result = check_current_ch3(owner=screen.psu)
+    value = result.get("value") if isinstance(result, dict) else None
+    if isinstance(result, dict) and result.get("result", "PASS") != "PASS":
+        value = None
+    try:
+        value = float(value)
+        if not math.isfinite(value):
+            raise ValueError("non-finite current")
+    except (TypeError, ValueError):
+        detail = result.get("observation", "no measurement result") if isinstance(result, dict) else str(result)
+        screen.log_signal.emit(
+            f"ERROR: {relay_name} CH3 current {phase} query failed: {detail}", True
+        )
+        return None
+    print(
+        f"[ISTJ CURRENT] {relay_name} | CH3 {phase}: {value:.2f} A",
+        flush=True,
+    )
+    return value
+
+
 # ── Relay command registry ──────────────────────────────────────────────────
 # Main relays: S21, S22, S23, S26
 # Sub relays:  J30 .. J54
@@ -91,16 +117,13 @@ def _relay_send(screen, cmd_name: str, relay_history: list, *, retry_on_fail: bo
     if not retry_on_fail:
         return False
 
-    # Abort takes priority over recovery — do not start a CH3 power-cycle
-    # and relay replay sequence that will just have to be unwound.
+    # Abort takes priority over recovery and relay replay.
     if getattr(screen, "abort_event", None) is not None and screen.abort_event.is_set():
         print(f"[RECOVERY] Relay '{cmd_name}' failed — abort requested, skipping recovery")
         return False
 
-    # ── Recovery: CH3 power-cycle + STM32 sync ───────────────────────────────
-    print(f"[RECOVERY] Relay '{cmd_name}' failed — power-cycling CH3 and replaying state...")
-
-    _ch3_power_cycle(screen)
+    # Recover the relay link without interrupting ISTJ board power.
+    print(f"[RECOVERY] Relay '{cmd_name}' failed — syncing STM32 and replaying state...")
     _stm32_sync_wait(screen)
 
     if getattr(screen, "abort_event", None) is not None and screen.abort_event.is_set():
@@ -128,26 +151,6 @@ def _relay_send(screen, cmd_name: str, relay_history: list, *, retry_on_fail: bo
     else:
         print(f"[RECOVERY] '{cmd_name}' still failed after recovery ✗")
     return retry_ok
-
-
-def _ch3_power_cycle(screen):
-    print("[RECOVERY] CH3 → OFF (de-powering board)...")
-    try:
-        screen.psu.psu_send_command("INST:NSEL 3")
-        time.sleep(0.1)
-        screen.psu.psu_send_command("OUTP OFF")
-        time.sleep(2.0)
-        print("[RECOVERY] CH3 OFF ✓")
-    except Exception as e:
-        print(f"[RECOVERY] CH3 OFF failed (non-fatal): {e}")
-
-    print("[RECOVERY] CH3 → ON (5V/1A, waiting for board boot)...")
-    try:
-        screen.psu.worker_ch3_5v()
-        time.sleep(5.0)
-        print("[RECOVERY] CH3 ON ✓")
-    except Exception as e:
-        print(f"[RECOVERY] CH3 ON failed (non-fatal): {e}")
 
 
 def _stm32_sync_wait(screen):
@@ -181,13 +184,8 @@ def _istj_shutdown_tail(screen):
         STM32RelayController.set_s27_off, STM32RelayController.set_s29_off,
         STM32RelayController.set_s30_off, STM32RelayController.set_s32_off,
         STM32RelayController.set_s34_off, STM32RelayController.set_s33_off,
-        STM32RelayController.set_s35_off,
+        STM32RelayController.set_s35_off, STM32RelayController.set_j50_off,
     ]
-    for fn in off_fns:
-        try:
-            STM32RelayController.send_with_retry_self_test(fn)
-        except Exception:
-            pass
     try:
         from devices.apx_analyzer import generator_control
         generator_control(screen, state="OFF")
@@ -198,6 +196,12 @@ def _istj_shutdown_tail(screen):
         _psu_ch2_off(screen)
     except Exception as e:
         screen.log_signal.emit(f"[ABORT] PSU shutdown failed (non-fatal): {e}", False)
+    for fn in off_fns:
+        try:
+            STM32RelayController.send_with_retry_self_test(fn)
+        except Exception:
+            pass
+
 
 # ── Core relay-group runner ─────────────────────────────────────────────────
 def _run_relay_group(screen, relay_history, group_relays, row_start, limits_table, overload_text=None, skip=None):
@@ -312,7 +316,6 @@ def _run_resistance_test(screen):
         ["j50", "j49", "j48", "j47", "j46", "j45", "j44", "j43", "j42", "j41", "j40", "j39"],
         row_start=93,
         limits_table=RESISTANCE_LIMITS, overload_text=RESISTANCE_OL_TEXT,
-        skip={"j50"},
     )
     overall_pass &= g3_pass
 
@@ -409,8 +412,7 @@ def _run_pairing_channel(screen, label, s_on, s_off, j_on, j_off, s_row, j_row, 
 
     # ── Baseline current before S relay ON ─────────────────────────────
     time.sleep(1.2)
-    baseline = check_current_ch3(screen.psu.psu_inst)
-    baseline_val = baseline["value"] if baseline else None
+    baseline_val = _read_ch3_current(screen, s_num, "baseline")
 
     # ── S relay ON ───────────────────────────────────────────────────────
     s_ok = STM32RelayController.send_with_retry_self_test(s_on)
@@ -418,8 +420,7 @@ def _run_pairing_channel(screen, label, s_on, s_off, j_on, j_off, s_row, j_row, 
 
     if s_ok:
         time.sleep(1.2)
-        after_s = check_current_ch3(screen.psu.psu_inst)
-        after_s_val = after_s["value"] if after_s else None
+        after_s_val = _read_ch3_current(screen, s_num, "after ON")
 
         if after_s_val is not None and baseline_val is not None and after_s_val > baseline_val:
             write_self_test_excel(f"F{s_row}", "CONNECTED")
@@ -429,8 +430,10 @@ def _run_pairing_channel(screen, label, s_on, s_off, j_on, j_off, s_row, j_row, 
                 screen.log_signal.emit(f"{s_num} successfully connected", False)
         else:
             write_self_test_excel(f"F{s_row}", "FAILED")
-            screen.log_signal.emit(f"ERROR: Connector {s_num} current check failed "
-                                    f"(baseline={baseline_val}, after={after_s_val})", True)
+            screen.log_signal.emit(
+                f"ERROR: Connector {s_num} CH3 current check failed; "
+                "measurement did not increase or was unavailable", True
+            )
             pair_pass = False
     else:
         write_self_test_excel(f"F{s_row}", "FAILED")
@@ -441,14 +444,15 @@ def _run_pairing_channel(screen, label, s_on, s_off, j_on, j_off, s_row, j_row, 
         pair_pass = False
 
     # ── J relay ON ───────────────────────────────────────────────────────
+    time.sleep(1.2)
+    j_baseline_val = _read_ch3_current(screen, j_num, "baseline")
     j_ok = STM32RelayController.send_with_retry_self_test(j_on)
 
     if j_ok:
         time.sleep(1.2)
-        after_j = check_current_ch3(screen.psu.psu_inst)
-        after_j_val = after_j["value"] if after_j else None
+        after_j_val = _read_ch3_current(screen, j_num, "after ON")
 
-        if after_j_val is not None and after_s_val is not None and after_j_val > after_s_val:
+        if after_j_val is not None and j_baseline_val is not None and after_j_val > j_baseline_val:
             write_self_test_excel(f"F{j_row}", "CONNECTED")
             if j_num.upper().startswith("S"):
                 screen.log_signal.emit(f"{j_num} successfully set to UP position", False)
@@ -456,8 +460,10 @@ def _run_pairing_channel(screen, label, s_on, s_off, j_on, j_off, s_row, j_row, 
                 screen.log_signal.emit(f"{j_num} successfully connected", False)
         else:
             write_self_test_excel(f"F{j_row}", "FAILED")
-            screen.log_signal.emit(f"ERROR: Connector {j_num} current check failed "
-                                    f"(prev={after_s_val}, after={after_j_val})", True)
+            screen.log_signal.emit(
+                f"ERROR: Connector {j_num} CH3 current check failed; "
+                "measurement did not increase or was unavailable", True
+            )
             pair_pass = False
     else:
         write_self_test_excel(f"F{j_row}", "FAILED")
@@ -511,6 +517,26 @@ _SBSEL_PAIRS = [
 ]
 
 
+def _sbsel_switch_off(screen, relay_name: str, command) -> bool:
+    """Command one SB SEL relay OFF and report command acknowledgment only."""
+    print(f"[SB SEL] Switching {relay_name} OFF")
+    try:
+        acknowledged = bool(STM32RelayController.send_with_retry_self_test(command))
+    except Exception as exc:
+        print(f"[SB SEL] {relay_name} OFF command failed: {exc}")
+        return False
+
+    if acknowledged:
+        print(
+            f"[SB SEL] {relay_name} OFF command acknowledged "
+            "(relay state not independently verified)"
+        )
+        return True
+
+    print(f"[SB SEL] {relay_name} OFF command failed")
+    return False
+
+
 def _run_sbsel_test(screen):
     """
     SB SEL (S35) sub-test — runs after all main pairing relays are OFF.
@@ -533,8 +559,7 @@ def _run_sbsel_test(screen):
 
     # ── Baseline CH3 current before S35 ON ──────────────────────────────
     time.sleep(1.2)
-    baseline = check_current_ch3(screen.psu.psu_inst)
-    baseline_val = baseline["value"] if baseline else None
+    baseline_val = _read_ch3_current(screen, "S35", "baseline")
 
     # ── S35 (SB SEL) ON ──────────────────────────────────────────────────
     sbsel_ok = STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s35_on)
@@ -542,8 +567,7 @@ def _run_sbsel_test(screen):
 
     if sbsel_ok:
         time.sleep(1.2)
-        after_sbsel = check_current_ch3(screen.psu.psu_inst)
-        sbsel_current_val = after_sbsel["value"] if after_sbsel else None
+        sbsel_current_val = _read_ch3_current(screen, "S35", "after ON")
 
         if (sbsel_current_val is not None and baseline_val is not None
                 and sbsel_current_val > baseline_val):
@@ -554,8 +578,8 @@ def _run_sbsel_test(screen):
             write_self_test_excel("F145", "FAILED")
             write_self_test_excel("I145", "FAIL")
             screen.log_signal.emit(
-                f"ERROR: SB SEL (S35) current check failed "
-                f"(baseline={baseline_val}, after={sbsel_current_val})", True
+                "ERROR: SB SEL (S35) CH3 current check failed; "
+                "measurement did not increase or was unavailable", True
             )
             sbsel_overall_pass = False
     else:
@@ -575,23 +599,23 @@ def _run_sbsel_test(screen):
         screen.log_signal.emit(f"({label}) pair test started", False)
 
         # ── S relay ON — must exceed SB SEL current ─────────────────────
+        s_baseline_val = _read_ch3_current(screen, s_num, "baseline")
         s_ok = STM32RelayController.send_with_retry_self_test(s_on)
-        after_s_val = sbsel_current_val
+        after_s_val = None
 
         if s_ok:
             time.sleep(1.2)
-            after_s = check_current_ch3(screen.psu.psu_inst)
-            after_s_val = after_s["value"] if after_s else None
+            after_s_val = _read_ch3_current(screen, s_num, "after ON")
 
-            if (after_s_val is not None and sbsel_current_val is not None
-                    and after_s_val > sbsel_current_val):
+            if (after_s_val is not None and s_baseline_val is not None
+                    and after_s_val > s_baseline_val):
                 write_self_test_excel(f"F{s_row}", "CONNECTED")
                 screen.log_signal.emit(f"{s_num} successfully set to UP position", False)
             else:
                 write_self_test_excel(f"F{s_row}", "FAILED")
                 screen.log_signal.emit(
-                    f"ERROR: Connector {s_num} current check failed "
-                    f"(sbsel={sbsel_current_val}, after={after_s_val})", True
+                    f"ERROR: Connector {s_num} CH3 current check failed; "
+                    "measurement did not increase or was unavailable", True
                 )
                 pair_pass = False
         else:
@@ -600,22 +624,22 @@ def _run_sbsel_test(screen):
             pair_pass = False
 
         # ── J relay ON — must exceed S-relay current ────────────────────
+        j_baseline_val = _read_ch3_current(screen, j_num, "baseline")
         j_ok = STM32RelayController.send_with_retry_self_test(j_on)
 
         if j_ok:
             time.sleep(1.2)
-            after_j = check_current_ch3(screen.psu.psu_inst)
-            after_j_val = after_j["value"] if after_j else None
+            after_j_val = _read_ch3_current(screen, j_num, "after ON")
 
-            if (after_j_val is not None and after_s_val is not None
-                    and after_j_val > after_s_val):
+            if (after_j_val is not None and j_baseline_val is not None
+                    and after_j_val > j_baseline_val):
                 write_self_test_excel(f"F{j_row}", "CONNECTED")
                 screen.log_signal.emit(f"{j_num} successfully connected", False)
             else:
                 write_self_test_excel(f"F{j_row}", "FAILED")
                 screen.log_signal.emit(
-                    f"ERROR: Connector {j_num} current check failed "
-                    f"(prev={after_s_val}, after={after_j_val})", True
+                    f"ERROR: Connector {j_num} CH3 current check failed; "
+                    "measurement did not increase or was unavailable", True
                 )
                 pair_pass = False
         else:
@@ -646,15 +670,50 @@ def _run_sbsel_test(screen):
 
         # ── Turn OFF J then S before next pair ───────────────────────────
         time.sleep(0.3)
-        STM32RelayController.send_with_retry_self_test(j_off)
+        j_off_ok = _sbsel_switch_off(screen, j_num, j_off)
         time.sleep(0.3)
-        STM32RelayController.send_with_retry_self_test(s_off)
+        s_off_ok = _sbsel_switch_off(screen, s_num, s_off)
         time.sleep(0.3)
+
+        # Confirm CH3 current is back at the SB SEL (S35) level before the next
+        # pair's baseline is read. If still elevated, resend OFF (with retries)
+        # and re-read.
+        if j_off_ok and s_off_ok and sbsel_current_val is not None:
+            returned_to_sbsel = False
+            for attempt in range(1, 4):
+                time.sleep(1.2)
+                settled_val = _read_ch3_current(screen, s_num, "after OFF")
+                if settled_val is not None and settled_val <= sbsel_current_val + 0.015:
+                    returned_to_sbsel = True
+                    break
+                if attempt == 3:
+                    break
+                screen.log_signal.emit(
+                    f"{s_num}/{j_num} CH3 current not back at SB SEL level — "
+                    f"resending OFF (attempt {attempt})", False
+                )
+                j_off_ok = _sbsel_switch_off(screen, j_num, j_off)
+                time.sleep(0.3)
+                s_off_ok = _sbsel_switch_off(screen, s_num, s_off)
+                if not j_off_ok or not s_off_ok:
+                    break
+            if not returned_to_sbsel:
+                s_off_ok = False
+
+        if not j_off_ok or not s_off_ok:
+            # Do not let an unconfirmed prior relay state contaminate the
+            # next pair's CH3 baseline or be attributed to S17/S18.
+            pair_pass = False
 
         sbsel_overall_pass &= pair_pass
+        if not j_off_ok or not s_off_ok:
+            break
 
     # ── Turn OFF S35 (SB SEL) at the end ─────────────────────────────────
-    STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s35_off)
+    s35_off_ok = _sbsel_switch_off(
+        screen, "S35", STM32RelayController.set_s35_off
+    )
+    sbsel_overall_pass &= s35_off_ok
     time.sleep(0.3)
 
     if sbsel_overall_pass:
@@ -665,7 +724,7 @@ def _run_sbsel_test(screen):
     return sbsel_overall_pass
 
 # ── Extra triplet pairing tests: S31→S14→J29 and S28→S19→J26 ──────────────
-# Gated on PSU CH1 current (unlike the S/J pairs above, which use CH3).
+# Gated on PSU CH3 current, with an independent baseline per relay.
 _EXTRA_TRIPLETS = [
     ("S31/S14/J29",
      STM32RelayController.set_s31_600ohm, STM32RelayController.set_s31_neutral,
@@ -683,7 +742,7 @@ _EXTRA_TRIPLETS = [
 def _run_extra_triplet_test(screen):
     """
     Extra triplet pairing tests: (S31/S14/J29) and (S28/S19/J26).
-    Each triplet is gated on PSU channel 1 current, checked incrementally:
+    Each relay is checked against its own fresh PSU CH3-current baseline:
       baseline -> r1 ON (must exceed baseline) -> r2 ON (must exceed r1) ->
       r3 ON (must exceed r2) -> APx THD/Freq read -> turn off r3, r2, r1.
 
@@ -703,10 +762,9 @@ def _run_extra_triplet_test(screen):
 
         screen.log_signal.emit(f"({label}) triplet test started", False)
 
-        # ── Baseline CH1 current before r1 ON ───────────────────────────
+        # ── Baseline CH3 current immediately before r1 ON ───────────────────────────
         time.sleep(1.2)
-        baseline = check_current_ch3(screen.psu.psu_inst)
-        baseline_val = baseline["value"] if baseline else None
+        baseline_val = _read_ch3_current(screen, r1_name, "baseline")
 
         # ── r1 (S31/S28) ON ─────────────────────────────────────────────
         r1_ok = STM32RelayController.send_with_retry_self_test(r1_on)
@@ -714,8 +772,7 @@ def _run_extra_triplet_test(screen):
 
         if r1_ok:
             time.sleep(1.2)
-            after_r1 = check_current_ch3(screen.psu.psu_inst)
-            after_r1_val = after_r1["value"] if after_r1 else None
+            after_r1_val = _read_ch3_current(screen, r1_name, "after ON")
 
             if after_r1_val is not None and baseline_val is not None and after_r1_val > baseline_val:
                 write_self_test_excel(f"F{r1_row}", "CONNECTED")
@@ -723,8 +780,8 @@ def _run_extra_triplet_test(screen):
             else:
                 write_self_test_excel(f"F{r1_row}", "FAILED")
                 screen.log_signal.emit(
-                    f"ERROR: Connector {r1_name} current check failed "
-                    f"(baseline={baseline_val}, after={after_r1_val})", True
+                    f"ERROR: Connector {r1_name} CH3 current check failed; "
+                    "measurement did not increase or was unavailable", True
                 )
                 triplet_pass = False
         else:
@@ -733,22 +790,22 @@ def _run_extra_triplet_test(screen):
             triplet_pass = False
 
         # ── r2 (S14/S19) ON ─────────────────────────────────────────────
+        r2_baseline_val = _read_ch3_current(screen, r2_name, "baseline")
         r2_ok = STM32RelayController.send_with_retry_self_test(r2_on)
-        after_r2_val = after_r1_val
+        after_r2_val = None
 
         if r2_ok:
             time.sleep(1.2)
-            after_r2 = check_current_ch3(screen.psu.psu_inst)
-            after_r2_val = after_r2["value"] if after_r2 else None
+            after_r2_val = _read_ch3_current(screen, r2_name, "after ON")
 
-            if after_r2_val is not None and after_r1_val is not None and after_r2_val > after_r1_val:
+            if after_r2_val is not None and r2_baseline_val is not None and after_r2_val > r2_baseline_val:
                 write_self_test_excel(f"F{r2_row}", "CONNECTED")
                 screen.log_signal.emit(f"{r2_name} successfully set to UP position", False)
             else:
                 write_self_test_excel(f"F{r2_row}", "FAILED")
                 screen.log_signal.emit(
-                    f"ERROR: Connector {r2_name} current check failed "
-                    f"(prev={after_r1_val}, after={after_r2_val})", True
+                    f"ERROR: Connector {r2_name} CH3 current check failed; "
+                    "measurement did not increase or was unavailable", True
                 )
                 triplet_pass = False
         else:
@@ -757,21 +814,21 @@ def _run_extra_triplet_test(screen):
             triplet_pass = False
 
         # ── r3 (J29/J26) ON ─────────────────────────────────────────────
+        r3_baseline_val = _read_ch3_current(screen, r3_name, "baseline")
         r3_ok = STM32RelayController.send_with_retry_self_test(r3_on)
 
         if r3_ok:
             time.sleep(1.2)
-            after_r3 = check_current_ch3(screen.psu.psu_inst)
-            after_r3_val = after_r3["value"] if after_r3 else None
+            after_r3_val = _read_ch3_current(screen, r3_name, "after ON")
 
-            if after_r3_val is not None and after_r2_val is not None and after_r3_val > after_r2_val:
+            if after_r3_val is not None and r3_baseline_val is not None and after_r3_val > r3_baseline_val:
                 write_self_test_excel(f"F{r3_row}", "CONNECTED")
                 screen.log_signal.emit(f"{r3_name} successfully connected", False)
             else:
                 write_self_test_excel(f"F{r3_row}", "FAILED")
                 screen.log_signal.emit(
-                    f"ERROR: Connector {r3_name} current check failed "
-                    f"(prev={after_r2_val}, after={after_r3_val})", True
+                    f"ERROR: Connector {r3_name} CH3 current check failed; "
+                    "measurement did not increase or was unavailable", True
                 )
                 triplet_pass = False
         else:
@@ -949,7 +1006,9 @@ def _visual_inspection_check(screen, message, image_filename, h_row, i_row):
         message,
         image_path
     )
-    screen._operator_event.wait()
+    while not screen._operator_event.wait(0.05):
+        screen.check_abort()
+    screen.check_abort()
 
     response = getattr(screen, "last_operator_response", None)
     write_self_test_excel(f"H{h_row}", response or "N/A")
@@ -995,38 +1054,32 @@ def _visual_relay_step(screen, relay_on_fn, relay_off_fn, f_row, ds_label,
 def _psu_channel_on(screen, channel: int, voltage: float, current: float):
     """Turn on the given PSU channel at the specified voltage/current."""
     try:
-        screen.psu.psu_send_command("*CLS")
-        screen.psu.psu_send_command(f"INST:NSEL {channel}")
-        time.sleep(0.1)
-        screen.psu.psu_send_command(f"SOUR{channel}:VOLT {voltage}")
-        time.sleep(0.05)
-        screen.psu.psu_send_command(f"SOUR{channel}:CURR {current}")
-        time.sleep(0.05)
-        screen.psu.psu_send_command("OUTP ON")
+        screen.psu.configure_channel(channel, voltage, current)
         time.sleep(0.5)
         screen.log_signal.emit(f"PSU CH{channel} ON — {voltage}V / {current}A", False)
     except Exception as e:
         screen.log_signal.emit(f"ERROR: PSU CH{channel} ON failed: {e}", True)
+        raise
 
 def _psu_ch1_off(screen):
-    """Turn off PSU CH1."""
+    """Turn off PSU CH1 (verified; recapture + manual-OFF popup on failure)."""
     try:
-        screen.psu.psu_send_command("INST:NSEL 1")
-        time.sleep(0.1)
-        screen.psu.psu_send_command("OUTP OFF")
-        time.sleep(0.3)
-        screen.log_signal.emit("PSU CH1 OFF (PASS)", False)
+        if screen.psu.ensure_channel_off(1):
+            time.sleep(0.3)
+            screen.log_signal.emit("PSU CH1 OFF (PASS)", False)
+        else:
+            screen.log_signal.emit("ERROR: PSU CH1 OFF failed (FAIL)", True)
     except Exception as e:
         screen.log_signal.emit(f"ERROR: PSU CH1 OFF failed: {e} (FAIL)", True)
         
 def _psu_ch2_off(screen):
-    """Turn off PSU CH2."""
+    """Turn off PSU CH2 (verified; recapture + manual-OFF popup on failure)."""
     try:
-        screen.psu.psu_send_command("INST:NSEL 2")
-        time.sleep(0.1)
-        screen.psu.psu_send_command("OUTP OFF")
-        time.sleep(0.3)
-        screen.log_signal.emit("PSU CH2 OFF (PASS)", False)
+        if screen.psu.ensure_channel_off(2):
+            time.sleep(0.3)
+            screen.log_signal.emit("PSU CH2 OFF (PASS)", False)
+        else:
+            screen.log_signal.emit("ERROR: PSU CH2 OFF failed (FAIL)", True)
     except Exception as e:
         screen.log_signal.emit(f"ERROR: PSU CH2 OFF failed: {e} (FAIL)", True)
         
@@ -1136,22 +1189,107 @@ def _run_visual_inspection_test(screen):
     )
     overall_pass &= p
 
-    # ── REMOTE: S23 ON → DS15 ────────────────────────────────────────────
-    p = _visual_relay_step(
-        screen, STM32RelayController.set_s23_remote, STM32RelayController.set_s23_local,
-        190, "DS15 (REMOTE)",
-        "• DS15 (REMOTE) LED should illuminate.", "ds_15.jpeg", 190, 190
-    )
-    overall_pass &= p
+    # ── DS14 completed. Prepare for DS15 REMOTE inspection ───────────────
+    # Required order:
+    # CH1 OFF → CH2 OFF → S23 REMOTE → CH1 ON → DS15 popup
+    # → CH1 OFF → S23 LOCAL
 
-    # ── PSU CH1/CH2 OFF — test finished ──────────────────────────────────
-    _psu_ch1_off(screen)
-    _psu_ch2_off(screen)
+    try:
+        # 1. Turn OFF both PSU channels before switching S23.
+        _psu_ch1_off(screen)
+        time.sleep(0.3)
+        _psu_ch2_off(screen)
+        time.sleep(0.3)
+
+        # 2. Switch S23 to REMOTE.
+        s23_remote_ok = STM32RelayController.send_with_retry_self_test(
+            STM32RelayController.set_s23_remote
+        )
+
+        write_self_test_excel(
+            "F190", "CONNECTED" if s23_remote_ok else "FAILED"
+        )
+
+        if s23_remote_ok:
+            screen.log_signal.emit(
+                "S23 successfully Switched to REMOTE (PASS)", False
+            )
+
+            # 3. Turn ON CH1 only. CH2 remains OFF.
+            _psu_channel_on(screen, 1, 28.0, 1.0)
+            time.sleep(0.5)
+
+            # 4. Display the DS15 inspection popup.
+            p = _visual_inspection_check(
+                screen,
+                "• DS15 (REMOTE) LED should illuminate.",
+                "ds_15.jpeg",
+                190,
+                190,
+            )
+            overall_pass &= p
+
+        else:
+            overall_pass = False
+            screen.log_signal.emit(
+                "ERROR: DS15 (REMOTE) — failed to switch S23 to REMOTE (FAIL)",
+                True,
+            )
+
+    except Exception as exc:
+        overall_pass = False
+        screen.log_signal.emit(
+            f"ERROR: DS15 REMOTE inspection sequence failed: {exc}",
+            True,
+        )
+
+    finally:
+        # 5. Always attempt to turn CH1 OFF after the DS15 sequence.
+        try:
+            _psu_ch1_off(screen)
+        except Exception as exc:
+            overall_pass = False
+            screen.log_signal.emit(
+                f"ERROR: Failed to turn PSU CH1 OFF after DS15: {exc}",
+                True,
+            )
+
+        # 6. Always attempt to restore S23 to LOCAL.
+        try:
+            s23_local_ok = STM32RelayController.send_with_retry_self_test(
+                STM32RelayController.set_s23_local
+            )
+
+            if s23_local_ok:
+                screen.log_signal.emit(
+                    "S23 successfully restored to LOCAL (PASS)", False
+                )
+            else:
+                overall_pass = False
+                screen.log_signal.emit(
+                    "ERROR: Failed to restore S23 to LOCAL (FAIL)", True
+                )
+
+        except Exception as exc:
+            overall_pass = False
+            screen.log_signal.emit(
+                f"ERROR: Exception while restoring S23 to LOCAL: {exc}",
+                True,
+            )
+
+    # CH2 was switched OFF before S23 entered REMOTE mode.
+    # No CH2 re-enable is performed during DS15 inspection.
 
     if overall_pass:
-        screen.log_signal.emit("==========VISUAL INSPECTION CHECK COMPLETED SUCCESSFULLY==========", False)
+        screen.log_signal.emit(
+            "==========VISUAL INSPECTION CHECK COMPLETED SUCCESSFULLY==========",
+            False,
+        )
     else:
-        screen.log_signal.emit("==========VISUAL INSPECTION CHECK COMPLETED WITH FAILURES==========", True)
+        screen.log_signal.emit(
+            "==========VISUAL INSPECTION CHECK COMPLETED WITH FAILURES==========",
+            True,
+        )
 
     return overall_pass
 
@@ -1173,9 +1311,6 @@ def _run_norm_stby_remote_test(screen):
     screen.log_signal.emit("==========VISUAL CHECK OF RELAY K101 STARTED==========", False)
     overall_pass = True
 
-    _psu_channel_on(screen, 1, 28.0, 1.0)
-    time.sleep(0.5)
-
     # ── S24 (NORM PWR / DS10,DS11) ───────────────────────────────────────
     STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s23_local)
     time.sleep(0.3)
@@ -1186,29 +1321,35 @@ def _run_norm_stby_remote_test(screen):
         screen.log_signal.emit("S24 (NORM PWR) successfully set to UP position (PASS)", False)
     else:
         screen.log_signal.emit("ERROR: Failed to set S24 to UP position (FAIL)", True)
+        
     time.sleep(0.5)
-
+    _psu_channel_on(screen, 1, 28.0, 1.0)
+    
+    time.sleep(0.5)
     p1 = _visual_inspection_check(
         screen,
         "NORM PWR: DS10 (+VN) & DS11 (-VN) LEDs should illuminate.",
         "ds_10_11.jpeg", 206, 206
     )
     overall_pass &= (s24_ok and p1)
-
+    time.sleep(0.3)
+    _psu_ch1_off(screen)
+    time.sleep(0.3)
     s23_rem_ok1 = STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s23_remote)
     if s23_rem_ok1:
         screen.log_signal.emit("S23 successfully set to REMOTE (PASS)", False)
     else:
         screen.log_signal.emit("ERROR: Failed to set S23 to REMOTE (FAIL)", True)
     time.sleep(0.5)
-
+    _psu_channel_on(screen, 1, 28.0, 1.0)
     p2 = _visual_inspection_check(
         screen,
         "NORM PWR: DS10 (+VN) & DS11 (-VN) LEDs should extinguish.",
         "ds_10_11.jpeg", 208, 208
     )
     overall_pass &= (s23_rem_ok1 and p2)
-
+    time.sleep(0.3)
+    _psu_ch1_off(screen)
     time.sleep(0.3)
     STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s24_off)
     STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s23_local)
@@ -1223,34 +1364,39 @@ def _run_norm_stby_remote_test(screen):
     else:
         screen.log_signal.emit("ERROR: Failed to set S25 to UP position (FAIL)", True)
     time.sleep(0.5)
-
+    _psu_channel_on(screen, 1, 28.0, 1.0)
+    time.sleep(0.5)
     p3 = _visual_inspection_check(
         screen,
         "STBY PWR: DS12 (+VN) & DS13 (-VN) LEDs should illuminate.",
         "ds_12_13.jpeg", 207, 207
     )
     overall_pass &= (s25_ok and p3)
-
+    time.sleep(0.3)
+    _psu_ch1_off(screen)
+    time.sleep(0.3)
     s23_rem_ok2 = STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s23_remote)
     if s23_rem_ok2:
         screen.log_signal.emit("S23 switched to REMOTE (PASS)", False)
     else:
         screen.log_signal.emit("ERROR: Failed to switch S23 to REMOTE (FAIL)", True)
     time.sleep(0.5)
-
+    _psu_channel_on(screen, 1, 28.0, 1.0)
+    time.sleep(0.5)
     p4 = _visual_inspection_check(
         screen,
         "STBY PWR: DS12 (+VN) & DS13 (-VN) LEDs should extinguish.",
         "ds_12_13.jpeg", 209, 209
     )
     overall_pass &= (s23_rem_ok2 and p4)
+    time.sleep(0.3)
+    _psu_ch1_off(screen)
+    time.sleep(0.3)
 
     time.sleep(0.3)
     STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s25_off)
     STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s23_local)
     time.sleep(0.3)
-
-    _psu_ch1_off(screen)
 
     if overall_pass:
         screen.log_signal.emit("==========VISUAL CHECK OF RELAY K101 COMPLETED SUCCESSFULLY==========", False)
@@ -1266,7 +1412,7 @@ def _run_pairing_test(screen):
     Rows F110..F143 (34 rows, 2 per pair — S row then J row).
     G/H/I110..G/H/I142 (17 rows, one per pair, on the S-relay row).
     """
-
+    
     configure_apx(screen)
     time.sleep(2)
     generator_control(screen, level="5.0 Vrms", frequency=1000)
@@ -1307,44 +1453,48 @@ def _run_pairing_test(screen):
 
 
 def _run_istj_sequence(screen):
+    overall_pass = True
     screen.check_abort()
-    screen.operator_signal.emit(
-        "⚠ Operator Action Required",
-        "• Please ensure that the ISTJ Self test board is properly connected.",
-        str(RESOURCES_DIR / "self_test.jpeg")
-    )
-    screen._operator_event.wait()
+    screen.confirm_board_connected()
     screen.check_abort()
     screen.abortable_sleep(1.2)
 
     screen.log_signal.emit("==========COMMENCING SINGLE RELAY TEST WITH DMM==========", False)
-    _run_resistance_test(screen)
+    overall_pass &= _run_resistance_test(screen)
     screen.check_abort()
 
     screen.abortable_sleep(1.2)
     screen.log_signal.emit("==========COMMENCING RELAY PAIRING TEST WITH APX==========", False)
-    _run_pairing_test(screen)
+    overall_pass &= _run_pairing_test(screen)
     screen.check_abort()
 
     screen.abortable_sleep(1.2)
     screen.log_signal.emit("==========COMMENCING VISUAL INSPECTION==========", False)
-    _run_visual_inspection_test(screen)
+    overall_pass &= _run_visual_inspection_test(screen)
     screen.check_abort()
 
     screen.abortable_sleep(1.2)
-    _run_norm_stby_remote_test(screen)
+    overall_pass &= _run_norm_stby_remote_test(screen)
     screen.check_abort()
 
     screen.abortable_sleep(1.2)
     screen.log_signal.emit("==========COMMENCING VOLTAGE RELAY TEST==========", False)
-    _run_voltage_relay_test(screen)
+    overall_pass &= _run_voltage_relay_test(screen)
     screen.check_abort()
 
     screen.abortable_sleep(1.2)
 
-    screen.log_signal.emit("==========SUCCESSFULLY COMPLETED ISTJ SELF TEST==========", False)
-    _psu_ch1_off(screen)
-    _psu_ch2_off(screen)
+    if overall_pass:
+        screen.log_signal.emit("==========SUCCESSFULLY COMPLETED ISTJ SELF TEST==========", False)
+    else:
+        screen.log_signal.emit("==========ISTJ SELF TEST COMPLETED WITH FAILURES==========", True)
+        # SelfTestWorker consumes this run-scoped aggregate for its own
+        # completion signal; the dialog also scans the required FAIL log.
+        if hasattr(screen, "_passed"):
+            screen._passed = False
+    # _psu_ch1_off(screen)
+    # _psu_ch2_off(screen)
+    return overall_pass
 
 
 def run(screen):
@@ -1353,7 +1503,7 @@ def run(screen):
     screen.log_signal.emit("==========COMMENCING ISTJ SELF TEST==========", False)
 
     try:
-        _run_istj_sequence(screen)
+        return _run_istj_sequence(screen)
     except TestAbortRequested:
         _istj_shutdown_tail(screen)
         raise

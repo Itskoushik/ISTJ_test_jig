@@ -198,6 +198,7 @@ class EmptyStateDialog(QDialog):
 
 class TestReportsScreen(QMainWindow):
     return_to_test_selection = pyqtSignal()
+    _maximize_on_navigation = True
 
     def __init__(self, reports_dir=None, mode="test", filter_options=None):
         super().__init__()
@@ -213,7 +214,6 @@ class TestReportsScreen(QMainWindow):
         self.setWindowTitle("HAL - Test Reports")
         self.setWindowIcon(QIcon(str(RESOURCES_DIR / "istj.png")))
         self.setStyleSheet("background-color: #f5f5f5;")
-        self.showMaximized()
 
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
@@ -762,7 +762,8 @@ class TestReportsScreen(QMainWindow):
     # -------------------------------------------------
     def on_back_clicked(self):
         self.return_to_test_selection.emit()
-        self.close()
+        if self.isVisible():
+            self.close()
         
 @staticmethod        
 def parse_filename_metadata(pdf_path: Path):

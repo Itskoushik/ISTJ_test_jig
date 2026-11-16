@@ -5,10 +5,12 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtGui import QFont, QColor
 from PyQt5.QtCore import Qt
 from core.paths import EXCEL_TEST_REPORTS_DIR,PDF_TEST_REPORTS_DIR
+from pathlib import Path
 import shutil
 import os
 import subprocess
 import sys
+import uuid
 
 
 class TestCompletionModal(QDialog):
@@ -162,9 +164,9 @@ class TestCompletionModal(QDialog):
             base_name = os.path.splitext(os.path.basename(self.report_path))[0]
 
             if self.save_as_pdf:
-                # ── Convert xlsx → pdf and save to PDF_TEST_REPORTS_DIR ──
-                pdf_dest = PDF_TEST_REPORTS_DIR / f"{base_name}.pdf"
-                self._convert_xlsx_to_pdf(self.report_path, str(pdf_dest))
+                export_test_report_pdf(self.report_path)
+                if self.parent() is not None and hasattr(self.parent(), "report_finalization_status"):
+                    self.parent().report_finalization_status = "COMPLETE"
                 self.accept()
             else:
                 # ── Save xlsx to EXCEL_TEST_REPORTS_DIR ──
@@ -174,6 +176,8 @@ class TestCompletionModal(QDialog):
                 self.accept()
 
         except Exception as e:
+            if self.parent() is not None and hasattr(self.parent(), "report_finalization_status"):
+                self.parent().report_finalization_status = "PDF_EXPORT_FAILED"
             QMessageBox.warning(self, "Save Failed", f"Could not save report:\n{e}")
 
     def _convert_xlsx_to_pdf(self, xlsx_path: str, pdf_path: str):
@@ -191,9 +195,9 @@ class TestCompletionModal(QDialog):
         LibreOffice only (win32com is Windows-only).
         """
         import platform
-        output_dir = str(PDF_TEST_REPORTS_DIR)
-        xlsx_abs   = os.path.abspath(xlsx_path)
-        pdf_abs    = os.path.abspath(pdf_path)
+        output_dir = str(PDF_TEST_REPORTS_DIR.expanduser().resolve())
+        xlsx_abs   = str(Path(xlsx_path).expanduser().resolve())
+        pdf_abs    = str(Path(pdf_path).expanduser().resolve())
 
         if platform.system() == "Windows":
             # ── Attempt 1: win32com (Excel COM) ──────────────────────────────
@@ -392,3 +396,44 @@ class TestCompletionModal(QDialog):
             for name, data in files.items():
                 zout.writestr(name, data)
         os.replace(tmp, xlsx_abs)
+
+
+def export_test_report_pdf(xlsx_path):
+    """Export a finalized test workbook to the canonical reports directory."""
+    source = Path(xlsx_path).expanduser().resolve()
+    if not source.is_file() or source.stat().st_size == 0:
+        raise FileNotFoundError(f"Finalized Excel report is missing or empty: {source}")
+
+    output_dir = PDF_TEST_REPORTS_DIR.expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    destination = output_dir / f"{source.stem}.pdf"
+    if destination.exists():
+        raise FileExistsError(
+            f"A PDF report already exists and will not be overwritten: {destination}"
+        )
+
+    # Convert into a private staging folder so a failed/partial export is never
+    # visible to the Test Reports screen as a completed PDF.
+    staging_dir = output_dir / ".staging"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    staged_pdf = staging_dir / f"{source.stem}.{uuid.uuid4().hex}.pdf"
+    try:
+        # The converter methods do not use QWidget state. Reuse the established
+        # Excel/LibreOffice conversion implementation without opening another UI.
+        converter = TestCompletionModal.__new__(TestCompletionModal)
+        converter._convert_xlsx_to_pdf(str(source), str(staged_pdf))
+
+        if not staged_pdf.is_file() or staged_pdf.stat().st_size == 0:
+            raise RuntimeError(
+                f"PDF conversion did not produce a non-empty file: {staged_pdf}"
+            )
+
+        # Same-volume hard-link creation is atomic and refuses to overwrite a
+        # report if another process published the same destination meanwhile.
+        os.link(staged_pdf, destination)
+        return destination
+    finally:
+        try:
+            staged_pdf.unlink(missing_ok=True)
+        except OSError:
+            pass

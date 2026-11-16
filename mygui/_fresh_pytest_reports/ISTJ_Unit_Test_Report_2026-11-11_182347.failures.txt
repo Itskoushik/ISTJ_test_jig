@@ -1,0 +1,9 @@
+ISTJ Unit Test Failure Details
+Started: 2026-11-11T18:23:47.2704881+05:30
+Finished: 2026-11-11T18:24:41.7465880+05:30
+JUnit testcase records: 748
+Passing unittest subtests: 352
+Warnings: 0
+Pytest duration: 46.25s; wall duration: 54.48s.
+
+No failures or errors were recorded by JUnit.

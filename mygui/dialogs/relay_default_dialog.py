@@ -493,9 +493,9 @@ class RelayDefaultProgressDialog(QDialog):
             self.badge.set_state("ok")
             self._set_bar_color("#2e7d32", "#66bb6a")
             self.pct_lbl.setStyleSheet("color:#2e7d32; background:transparent;")
-            self.status_lbl.setText("Hardware is now in its default state.")
-            self._set_panel("ok", "All relays switched to default state",
-                            "System is now in a safe state.")
+            self.status_lbl.setText("Controller acknowledged every default-state command.")
+            self._set_panel("ok", "All default-state commands acknowledged",
+                            "Relay controller reported no command failures.")
             if AUTO_CLOSE_MS > 0:
                 self.auto_note.setText("Proceeding automatically…")
                 QTimer.singleShot(AUTO_CLOSE_MS, self._auto_close)

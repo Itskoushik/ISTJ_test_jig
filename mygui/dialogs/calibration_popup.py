@@ -1,5 +1,5 @@
 from PyQt5.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QSizePolicy
-from PyQt5.QtGui import QFont, QPixmap, QColor
+from PyQt5.QtGui import QFont, QPixmap, QColor, QGuiApplication
 from PyQt5.QtCore import Qt
 from core.paths import RESOURCES_DIR
 
@@ -15,7 +15,7 @@ class CalibrationPopup(QDialog):
     def __init__(self, parent=None, model: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Message")
-        self.setGeometry(200, 200, 700, 550) 
+        self.resize(700, 550)
         self.setModal(True)
         self.setStyleSheet("background-color: #ffffff;")
 
@@ -82,6 +82,38 @@ class CalibrationPopup(QDialog):
         btn_layout.addStretch()
         layout.addLayout(btn_layout)
         self.ack_btn.setFocus()
+        self._center_on_available_screen()
+
+    def _center_on_available_screen(self):
+        """Center the popup on its parent's monitor, falling back to primary."""
+        screen = None
+        parent = self.parentWidget()
+        if parent is not None:
+            try:
+                handle = parent.windowHandle()
+                screen = handle.screen() if handle is not None else None
+            except RuntimeError:
+                screen = None
+            if screen is None:
+                try:
+                    screen = parent.screen()
+                except (AttributeError, RuntimeError):
+                    screen = None
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+
+        available = screen.availableGeometry()
+        frame = self.frameGeometry()
+        frame.moveCenter(available.center())
+        self.move(frame.topLeft())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Recenter after Qt creates the native window frame. This keeps the
+        # visible frame centered for both show() and exec_() paths.
+        self._center_on_available_screen()
         
     def keyPressEvent(self, event):
         key = event.key()

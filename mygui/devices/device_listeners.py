@@ -1,6 +1,8 @@
 from PyQt5.QtCore import QThread, pyqtSignal
 import time
+from threading import Event, Lock
 from devices.device_types import DeviceType
+from psu.psu_transactions import run_psu_transaction
     
 class DeviceListener(QThread):
     disconnected = pyqtSignal(DeviceType, str)
@@ -12,32 +14,52 @@ class DeviceListener(QThread):
         self._running = True
         self._paused = False
         self._polling = False
+        self._poll_state_lock = Lock()
+        self._poll_finished = Event()
+        self._poll_finished.set()
 
     def stop(self):
         self._running = False
 
     def _begin_poll(self) -> bool:
-        self._polling = True
-        if self._paused:
-            self._polling = False
-            return False
-        return True
+        with self._poll_state_lock:
+            if self._paused:
+                return False
+            self._polling = True
+            self._poll_finished.clear()
+            return True
 
-    def pause(self):
-        self._paused = True
-        deadline = time.monotonic() + 1.0      # bounded wait for an in-flight VISA/COM call
-        while self._polling and time.monotonic() < deadline:
-            time.sleep(0.01)
+    def _end_poll(self):
+        with self._poll_state_lock:
+            self._polling = False
+            self._poll_finished.set()
+
+    def pause(self, timeout: float = 10.0, abort_event=None) -> bool:
+        with self._poll_state_lock:
+            self._paused = True
+            if not self._polling:
+                return True
+        remaining = timeout
+        while remaining > 0:
+            if abort_event is not None and abort_event.is_set():
+                return False
+            interval = min(0.05, remaining)
+            if self._poll_finished.wait(interval):
+                return True
+            remaining -= interval
+        return self._poll_finished.is_set()
 
     def resume(self):
-        self._paused = False
+        with self._poll_state_lock:
+            self._paused = False
 
 
 class PSUListener(DeviceListener):
-    def __init__(self, psu_inst, psu_lock):
-        super().__init__(DeviceType.PSU, 1500)
+    def __init__(self, psu_inst, psu_lock, psu_owner=None):
+        super().__init__(DeviceType.PSU, 700)
         self.psu_inst = psu_inst
         self.psu_lock = psu_lock
+        self.psu_owner = psu_owner
         self.fail_count = 0   # 👈 important
 
     # AFTER
@@ -60,17 +82,23 @@ class PSUListener(DeviceListener):
             if not self._begin_poll():   # recheck after settle
                 continue
             try:
-                with self.psu_lock:
-                    resp = self.psu_inst.query("*IDN?")
-                self._polling = False
+                resp = run_psu_transaction(
+                    self.psu_owner, self.psu_lock, None,
+                    lambda inst: inst.query("*IDN?"),
+                    on_session=lambda inst: setattr(self, "psu_inst", inst),
+                )
+                self._end_poll()
                 if not resp:
                     raise Exception("Empty IDN")
                 self.fail_count = 0
 
             except Exception as e:
-                self._polling = False
+                self._end_poll()
                 self.fail_count += 1
-                if self.fail_count < 3:
+                # One isolated VISA timeout is transient. A second adjacent
+                # failure reports a communication loss; a Windows PnP removal
+                # bypasses this threshold through DeviceMonitor.
+                if self.fail_count < 2:
                     self.msleep(self.poll_ms)
                     continue
                 self.disconnected.emit(
@@ -99,20 +127,24 @@ class STM32Listener(DeviceListener):
     # disconnect/reconnect toast flicker.
     OS_CHECK_FAIL_THRESHOLD = 3
 
-    def __init__(self, serial_port, psu_inst=None, psu_lock=None):
+    def __init__(self, serial_port, psu_inst=None, psu_lock=None, psu_owner=None):
         super().__init__(DeviceType.MCU, 800)
         self.ser = serial_port
         self.psu_inst = psu_inst
         self.psu_lock = psu_lock
+        self.psu_owner = psu_owner
         self.ch3_fail_count = 0
         self.os_check_fail_count = 0
 
     def _psu_ch3_is_on(self) -> bool:
-        if self.psu_inst is None or self.psu_lock is None:
+        if self.psu_owner is None or self.psu_lock is None:
             return True  # no PSU handle wired at all — this is a wiring issue, not a device state
         try:
-            with self.psu_lock:
-                resp = self.psu_inst.query("OUTP? CH3").strip().upper()
+            resp = run_psu_transaction(
+                self.psu_owner, self.psu_lock, None,
+                lambda inst: inst.query(":OUTP? CH3").strip().upper(),
+                on_session=lambda inst: setattr(self, "psu_inst", inst),
+            )
             # A real, successful reply is authoritative — reset the
             # failure streak, and if it says OFF, report OFF immediately.
             # This keeps the "OFF is safety-critical" behavior intact.
@@ -152,11 +184,11 @@ class STM32Listener(DeviceListener):
 
                 # A clean pass resets the OS-level failure streak — only a
                 # run of consecutive failures is treated as a real disconnect.
-                self._polling = False
+                self._end_poll()
                 self.os_check_fail_count = 0
 
             except Exception as e:
-                self._polling = False
+                self._end_poll()
                 self.os_check_fail_count += 1
                 if self.os_check_fail_count < self.OS_CHECK_FAIL_THRESHOLD:
                     # Not enough consecutive failures yet to trust this as
@@ -181,8 +213,9 @@ class STM32Listener(DeviceListener):
 
 class OscilloscopeListener(DeviceListener):
     def __init__(self, visa_resource):
-        super().__init__(DeviceType.OSC, 1500)
+        super().__init__(DeviceType.OSC, 700)
         self.resource = visa_resource
+        self.fail_count = 0
 
     def run(self):
         while self._running:
@@ -193,12 +226,19 @@ class OscilloscopeListener(DeviceListener):
             if not self._begin_poll():
                 continue
             try:
-                resp = self.resource.query("*IDN?")
-                self._polling = False
+                from devices.oscilloscope_connection import OSC_IO_LOCK
+                with OSC_IO_LOCK:
+                    resp = self.resource.query("*IDN?")
+                self._end_poll()
                 if not resp:
                     raise Exception("Empty IDN")
+                self.fail_count = 0
             except Exception:
-                self._polling = False
+                self._end_poll()
+                self.fail_count += 1
+                if self.fail_count < 2:
+                    self.msleep(self.poll_ms)
+                    continue
                 self.disconnected.emit(
                     DeviceType.OSC,
                     "Oscilloscope disconnected (VISA lost)"
@@ -208,9 +248,17 @@ class OscilloscopeListener(DeviceListener):
 
 
 class DMMListener(DeviceListener):
-    def __init__(self, visa_resource):
-        super().__init__(DeviceType.DMM, 1500)
+    def __init__(self, visa_resource, io_lock=None, session_provider=None):
+        super().__init__(DeviceType.DMM, 700)
         self.resource = visa_resource
+        self.fail_count = 0
+        self.session_provider = session_provider
+        if io_lock is None:
+            # Keep generic DMM workflows coordinated with the reader too.
+            # Import at construction time to avoid a module import cycle.
+            from core import dmm_reader
+            io_lock = dmm_reader._dmm_lock
+        self.io_lock = io_lock
 
     def run(self):
         while self._running:
@@ -221,12 +269,24 @@ class DMMListener(DeviceListener):
             if not self._begin_poll():
                 continue
             try:
-                resp = self.resource.query("*IDN?")
-                self._polling = False
+                with self.io_lock:
+                    if self.session_provider is not None:
+                        session = self.session_provider()
+                        if (not session.connected
+                                or session.handle is not self.resource):
+                            self._end_poll()
+                            return
+                    resp = self.resource.query("*IDN?")
+                self._end_poll()
                 if not resp:
                     raise Exception("Empty IDN")
+                self.fail_count = 0
             except Exception:
-                self._polling = False
+                self._end_poll()
+                self.fail_count += 1
+                if self.fail_count < 2:
+                    self.msleep(self.poll_ms)
+                    continue
                 self.disconnected.emit(
                     DeviceType.DMM,
                     "DMM disconnected (VISA lost)"
@@ -238,10 +298,9 @@ class DMMListener(DeviceListener):
 
 class AudioAnalyzerListener(DeviceListener):
     def __init__(self):
-        super().__init__(DeviceType.AUDIO, 2000)
+        super().__init__(DeviceType.AUDIO, 900)
 
     def run(self):
-        from devices.apx_analyzer import get_apx   # import inside thread to avoid circular import
         fail_count = 0
         while self._running:
             if self._paused:
@@ -251,18 +310,19 @@ class AudioAnalyzerListener(DeviceListener):
             if not self._begin_poll():
                 continue
             try:
-                apx = get_apx()
-                if apx is None:
-                    raise Exception("APx global is None")
-                _ = apx.Version
-                self._polling = False
+                from devices.apx_analyzer import apx_session_health
+                state, _version, apx = apx_session_health()
+                if state != "healthy" or apx is None:
+                    raise Exception(f"APx automation session is not healthy ({state})")
+                self._end_poll()
                 fail_count = 0
             except Exception:
-                self._polling = False
+                self._end_poll()
                 fail_count += 1
                 if fail_count < 3:
                     self.msleep(self.poll_ms)
                     continue
+                self._running = False
                 self.disconnected.emit(
                     DeviceType.AUDIO,
                     "Audio Analyzer disconnected (APx DLL lost)"

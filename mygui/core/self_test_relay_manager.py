@@ -237,11 +237,18 @@ class AbortRelayCleanupDialog(QDialog):
         "fail": ("#ffebee", "#f2b8bd", "#fbd5d8", "!", "#c62828"),
     }
 
-    def __init__(self, relays, parent=None, send=_default_send):
+    def __init__(self, relays, parent=None, send=_default_send, finalize=None):
         super().__init__(parent)
         self._done = False
         self.failed = []
         self._total = len(relays)
+        # The progress bar and percentage describe relay operations only.
+        # Listener/final cleanup is shown as a separate status stage and must
+        # not change the denominator (e.g. 46/83 should display 55%, not 54%).
+        self._progress_total = self._total
+        self._finalize = finalize
+        self._verified = 0
+        self._attempted = 0
         self.setWindowTitle("Aborting Self Test")
         self.setModal(True)
         # Frameless + own header: no OS close button, cleanup must finish.
@@ -430,23 +437,51 @@ class AbortRelayCleanupDialog(QDialog):
         # 'done' = relays already attempted; this one is number done+1
         self._set_panel("run", f"Switching {label} OFF…",
                         f"Relay {done + 1} of {total}")
+        self.status_lbl.setText(
+            f"Resetting relays ({done}/{total} completed); {label} is in progress."
+        )
 
     def _on_attempted(self, done, total, label, ok):
+        # The bar tracks processed operations; confirmed OFF is shown
+        # separately so an unsuccessful relay never looks like a success.
+        done = max(self._attempted, min(int(done), self._total))
+        if done > self._attempted and ok:
+            self._verified += 1
+        self._attempted = done
         self.bar.setValue(done)
-        self.pct_lbl.setText(f"{int(done * 100 / max(total, 1))}%")
+        percentage = int((done / self._total) * 100) if self._total else 100
+        self.pct_lbl.setText(f"{percentage}%")
+        self.status_lbl.setText(
+            f"Resetting relays ({done}/{total}); {self._verified} confirmed OFF."
+        )
+        self._set_panel(
+            "run", "Relays processed", f"{done} of {total} operations; {label}"
+        )
 
     def _on_all_done(self, failed):
         self.failed = failed
-        self._done = True
+        if self._finalize is not None:
+            self._set_panel("run", "Finishing abort cleanup…",
+                            "Restoring device monitoring and safe state")
+            self.status_lbl.setText("Finalizing abort cleanup…")
+            try:
+                if self._finalize() is False:
+                    self.failed.append("Final cleanup")
+            except Exception as exc:
+                print(f"[ABORT-CLEANUP] Finalization raised: {exc}")
+                self.failed.append("Final cleanup")
         self.bar.setValue(self.bar.maximum())
-        self.pct_lbl.setText("100%")
+        self.pct_lbl.setText("100%" if not self.failed else "100% (incomplete)")
+        self._done = True
         if failed:
             self.badge.set_state("fail")
             self._set_bar_color("#c62828", "#ef5350")
             self.pct_lbl.setStyleSheet("color:#c62828; background:transparent;")
-            self.status_lbl.setText("Cleanup finished with errors.")
+            self.status_lbl.setText(
+                f"Cleanup incomplete: {self._verified} of {self._total} relays confirmed OFF."
+            )
             self._set_panel("fail", "Could not confirm OFF for some relays",
-                            ", ".join(failed))
+                            "Failed: " + ", ".join(failed))
         else:
             self.badge.set_state("ok")
             self._set_bar_color("#2e7d32", "#66bb6a")

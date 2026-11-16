@@ -102,9 +102,7 @@ def _handle_apx_crash(screen, step_label: str) -> bool:
         return False
 
     device_label = getattr(screen, "device_name", None) or "the current"
-    screen.log_signal.emit(
-        f"⚠ APX connection/communication lost during [{step_label}]", True
-    )
+    print("[DEVICE RECOVERY] APx connection failed; awaiting required recovery action", flush=True)
 
     # ── Step 1: notify operator, block until they close the popup ────────
     # Single combined popup — the operator must do BOTH things below
@@ -139,7 +137,7 @@ def _handle_apx_crash(screen, step_label: str) -> bool:
             return False
 
         attempt += 1
-        screen.log_signal.emit(f"[APX RECOVERY] auto-reconnect attempt {attempt}…", False)
+        print(f"[{time.strftime('%H:%M:%S')}] [APX RECOVERY] auto-reconnect attempt {attempt}…")
         try:
             is_jb = getattr(screen, "is_junction_box_mode", lambda: False)()
             ok = _reconnect_apx(screen, is_jb, attempt=1)
@@ -148,9 +146,7 @@ def _handle_apx_crash(screen, step_label: str) -> bool:
             ok = False
 
         if ok:
-            screen.log_signal.emit(
-                f"✅ APX reconnected — retrying [{step_label}]…", False
-            )
+            print("[DEVICE RECOVERY] APx session recovered", flush=True)
             return True
 
         print(f"[APX RECOVERY] attempt {attempt} failed — retrying in 5s…")
@@ -238,6 +234,15 @@ def install_equipment_apx_recovery_hooks(screen):
 
     _active_screen = screen
 
+    def _recover_guarded_operation(error, operation_name, _context):
+        print(
+            f"[{time.strftime('%H:%M:%S')}] [APX RECOVERY] guarded operation "
+            f"{operation_name} failed: {type(error).__name__}: {error}"
+        )
+        return _handle_apx_crash(screen, operation_name)
+
+    _apx_module.register_apx_recovery_handler(_recover_guarded_operation)
+
     _original_read_apx_meter = _apx_module.read_apx_meter
     _original_generator_ctrl = _apx_module.generator_control
     _original_read_thd_freq  = _apx_module.read_apx_thd_freq
@@ -263,6 +268,8 @@ def remove_equipment_apx_recovery_hooks():
         current = _apx_module.read_apx_meter
         _patch_attr("read_apx_meter", current, _original_read_apx_meter)
         _original_read_apx_meter = None
+
+    _apx_module.register_apx_recovery_handler(None)
 
     if _original_generator_ctrl is not None:
         current = _apx_module.generator_control

@@ -1,5 +1,5 @@
 from PyQt5.QtGui import QFont, QTextDocument
-from PyQt5.QtCore import QSize
+from PyQt5.QtCore import QSize, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QTextEdit,
     QPushButton, QMessageBox, QFileDialog
@@ -22,7 +22,10 @@ class LogsViewerDialog(QDialog):
     Dialog window to view detailed logs and export them to PDF.
     """
 
-    def __init__(self, parent=None, logs_text="", logs_data=None):
+    closed = pyqtSignal()
+
+    def __init__(self, parent=None, logs_text="", logs_data=None,
+                 inspection_status="Snapshot"):
         super().__init__(parent)
 
         self.setWindowTitle("Detailed Logs Viewer")
@@ -38,6 +41,13 @@ class LogsViewerDialog(QDialog):
         title.setFont(QFont("Arial", 13, QFont.Bold))
         title.setStyleSheet("color: #1a5da8;")
         main_layout.addWidget(title)
+
+        self.status_label = QLabel(inspection_status)
+        self.status_label.setStyleSheet(
+            "color:#17518f; background:#e8f1fb; border:1px solid #c7dcf5; "
+            "border-radius:5px; padding:7px 10px; font-weight:600;"
+        )
+        main_layout.addWidget(self.status_label)
 
         # ✅ Logs text box FIRST
         self.logs_box = QTextEdit()
@@ -216,3 +226,7 @@ class LogsViewerDialog(QDialog):
 
         except Exception as e:
             QMessageBox.critical(self, "PDF Export Failed", f"❌ Failed to generate PDF:\n{e}")
+
+    def closeEvent(self, event):
+        event.accept()
+        QTimer.singleShot(0, self.closed.emit)

@@ -1,0 +1,2 @@
+No pytest failures or errors.
+743 JUnit testcase records passed; 350 passing unittest subtests; 0 warnings; 47.27 seconds.

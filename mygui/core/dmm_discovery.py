@@ -1,19 +1,39 @@
 import pyvisa
 
 
-def _validate_rigol_dmm(inst, res_name):
+def _is_rigol_dm3068_resource(resource_name):
+    """Recognize the DM3000 USB identity before issuing DMM-only commands."""
+    resource = str(resource_name).upper()
+    return (resource.startswith("USB") and "0X1AB1" in resource
+            and "0X0C94" in resource)
+
+
+def _validate_rigol_dmm(inst, res_name, clear_status=False,
+                        expected_identity=None):
     """
     Validates an already-open VISA resource is a genuine, stable Rigol DMM.
     Does not close inst. Returns (True, info_message) or (False, reason).
     """
     try:
+        if clear_status:
+            inst.write("*CLS")
         idn = inst.query("*IDN?").strip()
     except Exception as e:
-        return False, f"IDN query failed: {e}"
+        stage = "*CLS / IDN" if clear_status else "IDN"
+        return False, f"{stage} validation failed: {e}"
 
     idn_upper = idn.upper()
-    if "RIGOL" not in idn_upper or "DM" not in idn_upper:
-        return False, f"Not a Rigol DMM (IDN={idn})"
+    parts = [part.strip() for part in idn.split(",")]
+    if (len(parts) < 2 or "RIGOL" not in parts[0].upper()
+            or not parts[1].upper().startswith("DM3068")):
+        return False, f"Not the expected Rigol DM3068 (IDN={idn})"
+
+    if expected_identity:
+        expected = [part.strip() for part in expected_identity.split(",")]
+        candidate = parts
+        if (len(expected) >= 3 and len(candidate) >= 3
+                and expected[2] and candidate[2] != expected[2]):
+            return False, f"Unexpected Rigol DMM identity (IDN={idn})"
 
     try:
         inst.query("*IDN?")
@@ -35,7 +55,8 @@ def _validate_rigol_dmm(inst, res_name):
     return True, message
 
 
-def discover_dmm(exclude_resources=None, log_fn=None):
+def discover_dmm(exclude_resources=None, log_fn=None, clear_status=False,
+                 resource_manager=None, expected_identity=None):
     """
     Detect a Rigol DMM and return (ok, message, inst).
 
@@ -59,7 +80,10 @@ def discover_dmm(exclude_resources=None, log_fn=None):
     exclude = set(exclude_resources or [])
 
     try:
-        rm = pyvisa.ResourceManager()
+        # Callers that own a DMM session pass its manager so discovery and
+        # the eventual session publication keep the same VISA ownership.
+        rm = (resource_manager if resource_manager is not None
+              else pyvisa.ResourceManager())
         resources = rm.list_resources()
     except Exception as e:
         return False, f"DMM VISA error: {str(e)}", None
@@ -78,6 +102,12 @@ def discover_dmm(exclude_resources=None, log_fn=None):
             _log(f"[DMM] Skipping non-USB resource: {res}")
             continue
 
+        # DMM discovery is shared by ordinary workflows; status clearing is
+        # opt-in for callers such as Equipment Self Test refresh.
+        if not _is_rigol_dm3068_resource(res):
+            _log(f"[DMM] Skipping non-DM3068 USB resource: {res}")
+            continue
+
         if res in exclude:
             _log(f"[DMM] Skipping claimed resource: {res}")
             continue
@@ -88,7 +118,10 @@ def discover_dmm(exclude_resources=None, log_fn=None):
             inst = rm.open_resource(res)
             inst.timeout = 3000
 
-            ok, info = _validate_rigol_dmm(inst, res)
+            ok, info = _validate_rigol_dmm(
+                inst, res, clear_status=clear_status,
+                expected_identity=expected_identity,
+            )
             if ok:
                 _log(f"[DMM] Valid Rigol DMM found: {res}")
                 return True, info, inst

@@ -85,19 +85,37 @@ def scan_all_instruments(log, skip_resources: set = None):
         r for r in all_resources
         if (r.startswith("USB") or r.startswith("TCPIP"))
         and r not in (skip_resources or set())   # ← skip already-claimed
+        # The PSU has its own discovery/ownership path. Never open a second
+        # handle here, including when that dedicated discovery just failed.
+        and not ("0X1AB1" in r.upper() and "0X0E11" in r.upper())
     ]
 
     devices = {
         "dmm": None,
         "oscilloscope": None,
         "power": None,
+        "_resource_manager": rm,
     }
 
     log(f"Scanning VISA resources... ({len(resources)} found)", False)
 
     for res in resources:
+        inst = None
         try:
             inst = rm.open_resource(res, timeout=3000)
+            resource_upper = res.upper()
+            if (resource_upper.startswith("USB")
+                    and "0X1AB1" in resource_upper
+                    and "0X0C94" in resource_upper):
+                try:
+                    inst.write("*CLS")
+                except Exception as exc:
+                    try:
+                        inst.close()
+                    except Exception:
+                        pass
+                    log(f"DMM validation failed at {res}: *CLS failed: {exc}", True)
+                    continue
 
             # Tektronix scopes reject '\n' termination — let VISA use defaults
             try:

@@ -15,7 +15,7 @@ PREREQUISITES = [
     {
         "name": "APx500 Software",
         "registry_key": r"SOFTWARE\Audio Precision\APx500",
-        "exe_path": r"\\?\C:\Program Files\Audio Precision\APx500 9.2\AudioPrecision.APx500.exe",
+        "exe_path": None,  # resolved dynamically from the installed APx API
     },
     {
         "name": "LibreOffice",
@@ -39,34 +39,30 @@ def check_registry(key_path: str) -> bool:
         return False
 
 import hashlib
-from db.db_paths import DATABASE_DIR  # make sure this resolves to {app}
+from db.db_paths import TRUSTED_HASH_PATH
 
 def check_istj_integrity() -> bool:
-    import hashlib
-
+    # Source runs execute under Python, not the packaged ISTJ release EXE.
+    # Keep development usable without creating a trusted hash from that
+    # unrelated interpreter binary.
+    if not getattr(sys, "frozen", False):
+        print("[INTEGRITY] Development source run; packaged executable check skipped")
+        return True
     try:
         exe_path = os.path.abspath(sys.executable)
-
-        # Compute actual hash of this exe
         sha256 = hashlib.sha256()
         with open(exe_path, "rb") as f:
             for chunk in iter(lambda: f.read(8192), b""):
                 sha256.update(chunk)
         actual = sha256.hexdigest().lower()[:16]
-
-        hash_file = DATABASE_DIR / "istj.hash"
-
-        if not hash_file.exists():
-            # First run (no installer): self-register this exe's hash as trusted
-            hash_file.parent.mkdir(parents=True, exist_ok=True)
-            hash_file.write_text(actual)
-            print(f"[INTEGRITY] Hash file created on first run: {actual}")
-            return True
-
+        hash_file = TRUSTED_HASH_PATH
+        if not hash_file.is_file():
+            print(f"[INTEGRITY] Trusted release manifest not found: {hash_file}")
+            return False
         expected = hash_file.read_text().strip().lower()
         match = (actual == expected)
         if not match:
-            print(f"[INTEGRITY] MISMATCH — expected: {expected[:16]}... got: {actual[:16]}...")
+            print(f"[INTEGRITY] MISMATCH — expected: {expected[:16]} got: {actual[:16]}")
         return match
 
     except Exception as e:
@@ -80,6 +76,22 @@ def run_prereq_check() -> dict:
     results["ISTJ"] = check_istj_integrity()
 
     for prereq in PREREQUISITES:
+        if prereq["name"] == "APx500 Software":
+            try:
+                from devices.apx_analyzer import find_apx_install_dir
+                apx_root = find_apx_install_dir()
+            except Exception as exc:
+                print(f"[STARTUP] APx installation discovery failed: {type(exc).__name__}: {exc}")
+                apx_root = None
+            candidates = (
+                [apx_root / "AudioPrecision.APx500.exe", apx_root / "APx500.exe"]
+                if apx_root is not None else []
+            )
+            results[prereq["name"]] = bool(
+                apx_root is not None and any(path.is_file() for path in candidates)
+            )
+            continue
+
         reg_ok = check_registry(prereq["registry_key"])
 
         exe_path = prereq["exe_path"]
@@ -135,8 +147,7 @@ class PrereqCheckDialog(QDialog):
 
         # ── Checksum display ──────────────────────────────────────
         try:
-            from db.db_paths import DATABASE_DIR
-            hash_file = DATABASE_DIR / "istj.hash"
+            hash_file = TRUSTED_HASH_PATH
             expected = hash_file.read_text().strip().upper()
 
             exe_path = os.path.abspath(sys.executable)

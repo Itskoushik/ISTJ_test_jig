@@ -10,14 +10,7 @@ from core.test_abort import TestAbortRequested
 def _psu_ch1_apply(screen, voltage: float, current: float):
     """Set PSU CH1 to the given voltage/current and ensure output is ON."""
     try:
-        screen.psu.psu_send_command("*CLS")
-        screen.psu.psu_send_command("INST:NSEL 1")
-        time.sleep(0.1)
-        screen.psu.psu_send_command(f"SOUR1:VOLT {voltage}")
-        time.sleep(0.05)
-        screen.psu.psu_send_command(f"SOUR1:CURR {current}")
-        time.sleep(0.05)
-        screen.psu.psu_send_command("OUTP ON")
+        screen.psu.configure_channel(1, voltage, current)
         time.sleep(0.5)
         screen.log_signal.emit(f"PSU CH1 set to {voltage}V / {current}A (PASS)", False)
     except Exception as e:
@@ -25,62 +18,40 @@ def _psu_ch1_apply(screen, voltage: float, current: float):
 
 
 def _psu_ch1_off(screen):
-    """Turn off PSU CH1."""
+    """Turn off PSU CH1 (verified; recapture + manual-OFF popup on failure)."""
     try:
-        screen.psu.psu_send_command("INST:NSEL 1")
-        time.sleep(0.1)
-        screen.psu.psu_send_command("OUTP OFF")
-        time.sleep(0.3)
-        screen.log_signal.emit("PSU CH1 OFF (PASS)", False)
+        if screen.psu.ensure_channel_off(1):
+            time.sleep(0.3)
+            screen.log_signal.emit("PSU CH1 OFF (PASS)", False)
+        else:
+            screen.log_signal.emit("ERROR: PSU CH1 OFF failed (FAIL)", True)
     except Exception as e:
         screen.log_signal.emit(f"ERROR: PSU CH1 OFF failed: {e} (FAIL)", True)
-
-
-def _psu_ch2_off(screen):
-    """
-    Safety-net shutdown for PSU CH2. The DMM self test itself never
-    powers CH2 — but if an earlier self test (e.g. ISTJ's visual
-    inspection, which uses CH2 for the +28V light check) left CH2
-    energized because it was interrupted, nothing else guarantees it
-    gets turned off before this test's result is trusted.
-    """
-    try:
-        screen.psu.psu_send_command("INST:NSEL 2")
-        time.sleep(0.1)
-        screen.psu.psu_send_command("OUTP OFF")
-        time.sleep(0.3)
-        screen.log_signal.emit("PSU CH2 OFF (safety check)", False)
-    except Exception as e:
-        screen.log_signal.emit(f"ERROR: PSU CH2 OFF failed: {e} (FAIL)", True)
 
 
 # ── CH1 relay + voltage test (S23/S21/J30 @ 7V/14V/28V) ─────────────────────
 def _run_ch1_relay_voltage_test(screen):
 
-    # ── Step 1: PSU CH1 ON at 7V / 1A ────────────────────────────────────
-    _psu_ch1_apply(screen, 7.0, 1.0)
-    screen.check_abort()
-    screen.abortable_sleep(1.0)
-
     # ── Turn on S23, S21, then J30 ────────────────────────────────────────
     s23_ok = STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s23_remote)
     screen.abortable_sleep(0.3)
-    s21_ok = STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s21_on)
-    screen.abortable_sleep(0.3)
-    j30_ok = STM32RelayController.send_with_retry_self_test(STM32RelayController.set_j30_on)
-    screen.check_abort()
-    screen.abortable_sleep(1.0)
-
     if s23_ok:
         screen.log_signal.emit("S23 successfully set to REMOTE", False)
     else:
         screen.log_signal.emit("ERROR: Failed to set S23 to REMOTE", True)
-
+    # ── Step 1: PSU CH1 ON at 7V / 1A ────────────────────────────────────
+    _psu_ch1_apply(screen, 7.0, 1.0)
+    screen.check_abort()
+    screen.abortable_sleep(1.0)
+    s21_ok = STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s21_on)
+    screen.abortable_sleep(0.3)
     if s21_ok:
         screen.log_signal.emit("S21 successfully set to UP position", False)
     else:
         screen.log_signal.emit("ERROR: Failed to set S21 to UP position", True)
-
+    j30_ok = STM32RelayController.send_with_retry_self_test(STM32RelayController.set_j30_on)
+    screen.check_abort()
+    screen.abortable_sleep(1.0)
     if j30_ok:
         screen.log_signal.emit("J30 successfully connected", False)
     else:
@@ -123,6 +94,8 @@ def _run_ch1_relay_voltage_test(screen):
     # raised means normal completion, and this shutdown tail must always
     # run. On abort, the same shutdown is performed explicitly by run()'s
     # except block instead.
+    _psu_ch1_off(screen)
+    # _psu_ch2_off(screen)
     if STM32RelayController.send_with_retry_self_test(STM32RelayController.set_j30_off):
         screen.log_signal.emit("J30 successfully disconnected", False)
     else:
@@ -141,8 +114,7 @@ def _run_ch1_relay_voltage_test(screen):
         screen.log_signal.emit("ERROR: Failed to set S23 to LOCAL position", True)
     time.sleep(0.3)
 
-    _psu_ch1_off(screen)
-    _psu_ch2_off(screen)
+
 
 
 def _dmm_abort_shutdown(screen):
@@ -150,6 +122,7 @@ def _dmm_abort_shutdown(screen):
     mid-sequence — mirrors the normal end-of-test relay/CH1/CH2 shutdown
     above, since the abort skipped past it."""
     screen.log_signal.emit("[ABORT] DMM self test cancelled — powering down relays/CH1/CH2...", False)
+    _psu_ch1_off(screen)
     try:
         STM32RelayController.send_with_retry_self_test(STM32RelayController.set_j30_off)
         time.sleep(0.05)
@@ -159,8 +132,7 @@ def _dmm_abort_shutdown(screen):
         time.sleep(0.05)
     except Exception as e:
         screen.log_signal.emit(f"[ABORT] Relay shutdown failed (non-fatal): {e}", False)
-    _psu_ch1_off(screen)
-    _psu_ch2_off(screen)
+
 
 
 # ── Relay command registry ────────────────────────────────────────────────────
@@ -179,7 +151,7 @@ _RELAY_CMD_MAP = {
 def _relay_send(screen, cmd_name: str, relay_history: list, *, retry_on_fail: bool = True) -> bool:
     """
     Send a relay command, record it in history on success.
-    On failure, if retry_on_fail=True: power-cycle CH3, replay history, retry once.
+    On failure, if retry_on_fail=True: sync STM32, replay history, retry once.
 
     Returns True if the command ultimately succeeded, False otherwise.
     """
@@ -193,16 +165,15 @@ def _relay_send(screen, cmd_name: str, relay_history: list, *, retry_on_fail: bo
     if not retry_on_fail:
         return False
 
-    # Abort takes priority over recovery — do not start a CH3 power-cycle
-    # and relay replay sequence that will just have to be unwound.
+    # Abort takes priority over recovery and relay replay.
     if getattr(screen, "abort_event", None) is not None and screen.abort_event.is_set():
         print(f"[RECOVERY] Relay '{cmd_name}' failed — abort requested, skipping recovery")
         return False
 
-    # ── Recovery: CH3 power-cycle + STM32 sync ───────────────────────────────
-    print(f"[RECOVERY] Relay '{cmd_name}' failed — power-cycling CH3 and replaying state...")
+    # -- Recovery: STM32 sync without interrupting CH3 --
+    print(f"[RECOVERY] Relay '{cmd_name}' failed — syncing STM32 and replaying state...")
 
-    _ch3_power_cycle(screen)
+    # Keep CH3 energized; sync and replay relay state instead.
     _stm32_sync_wait(screen)
 
     if getattr(screen, "abort_event", None) is not None and screen.abort_event.is_set():
@@ -233,27 +204,6 @@ def _relay_send(screen, cmd_name: str, relay_history: list, *, retry_on_fail: bo
     return retry_ok
 
 
-def _ch3_power_cycle(screen):
-    """Turn CH3 OFF then back ON at 5V/1A via the worker's psu handle."""
-    print("[RECOVERY] CH3 → OFF (de-powering board)...")
-    try:
-        screen.psu.psu_send_command("INST:NSEL 3")
-        time.sleep(0.1)
-        screen.psu.psu_send_command("OUTP OFF")
-        time.sleep(2.0)
-        print("[RECOVERY] CH3 OFF ✓")
-    except Exception as e:
-        print(f"[RECOVERY] CH3 OFF failed (non-fatal): {e}")
-
-    print("[RECOVERY] CH3 → ON (5V/1A, waiting for board boot)...")
-    try:
-        screen.psu.worker_ch3_5v()
-        time.sleep(5.0)   # board boot + USB enumeration
-        print("[RECOVERY] CH3 ON ✓")
-    except Exception as e:
-        print(f"[RECOVERY] CH3 ON failed (non-fatal): {e}")
-
-
 def _stm32_sync_wait(screen):
     """Send STM32 sync and wait for confirmation."""
     print("[RECOVERY] Syncing STM32...")
@@ -276,12 +226,7 @@ def run(screen):
     set_ch1_ch2_scale_10v(screen)
     screen.log_signal.emit("==========COMMENCING DMM (DIGITAL MULTIMETER) SELF TEST===========", False)
 
-    screen.operator_signal.emit(
-        "⚠ Operator Action Required",
-        "• Please ensure that the ISTJ Self test board is properly connected.",
-        str(RESOURCES_DIR / "self_test.jpeg")   # empty string "" if no image
-    )
-    screen._operator_event.wait()
+    screen.confirm_board_connected()
     screen.check_abort()   # operator may have aborted instead of clicking OK
 
     # ── CH1 relay + voltage test (S23/S21/J30 @ 7V/14V/28V) ─────────────

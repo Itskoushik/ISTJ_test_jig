@@ -17,7 +17,8 @@ class _SpaceSafeButton(QPushButton):
         
 class OperatorInfoPopup(QDialog):
     def __init__(self, title, message, image_path=None, buttons="ok",
-                 timer_seconds=None, rich_html=False, image_size=420, parent=None):
+                 timer_seconds=None, rich_html=False, image_size=420, parent=None,
+                 split_retry_buttons=False):
         super().__init__(parent)
         self.result_status = None
         self.operator_response = None
@@ -95,7 +96,8 @@ class OperatorInfoPopup(QDialog):
 
                 # BUTTONS
         btn_layout = QHBoxLayout()
-        btn_layout.addStretch()
+        if not (buttons == "retry_abort" and split_retry_buttons):
+            btn_layout.addStretch()
 
         if buttons == "yes_no":
             self.yes_btn = _SpaceSafeButton("Yes")
@@ -130,20 +132,21 @@ class OperatorInfoPopup(QDialog):
 
         elif buttons == "retry_abort":
             self.retry_btn = _SpaceSafeButton("🔁 Retry")
-            self.retry_btn.setFixedSize(190, 38)
+            self.retry_btn.setFixedSize(190, 40 if split_retry_buttons else 38)
             self.retry_btn.setFont(QFont("Segoe UI", 10, QFont.Bold))
             self.retry_btn.setFocusPolicy(Qt.StrongFocus)
             self.retry_btn.setStyleSheet("""
                 QPushButton {
-                    background-color: #2e7d32; color: white;
-                    border: 1px solid #1b5e20; border-radius: 2px;
+                    background-color: #1976d2; color: white;
+                    border: 1px solid #1565c0; border-radius: 2px;
                 }
-                QPushButton:hover { background-color: #1b5e20; }
+                QPushButton:hover { background-color: #1565c0; }
             """)
             self.retry_btn.clicked.connect(self._on_yes)
 
             self.abort_btn = _SpaceSafeButton("✖ Abort")
-            self.abort_btn.setFixedSize(140, 38)
+            self.abort_btn.setFixedSize(190 if split_retry_buttons else 140,
+                                        40 if split_retry_buttons else 38)
             self.abort_btn.setFont(QFont("Segoe UI", 10, QFont.Bold))
             self.abort_btn.setFocusPolicy(Qt.StrongFocus)
             self.abort_btn.setStyleSheet("""
@@ -156,6 +159,8 @@ class OperatorInfoPopup(QDialog):
             self.abort_btn.clicked.connect(self._on_no)
 
             btn_layout.addWidget(self.retry_btn)
+            if split_retry_buttons:
+                btn_layout.addStretch()
             btn_layout.addWidget(self.abort_btn)
             self.retry_btn.setFocus()
 
@@ -191,7 +196,8 @@ class OperatorInfoPopup(QDialog):
             btn_layout.addWidget(self.ok_btn)
             self.ok_btn.setFocus()
 
-        btn_layout.addStretch()
+        if not (buttons == "retry_abort" and split_retry_buttons):
+            btn_layout.addStretch()
         main_layout.addLayout(btn_layout)
 
         # ── Drag-anywhere support ──────────────────────────────────────

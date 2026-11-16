@@ -10,6 +10,7 @@ from threading import Lock
 from core.paths import SELF_TEST_REPORTS_DIR, EXCEL_TEST_REPORTS_DIR, LOGS_SELF_TEST_DIR, LOGS_PDF_DIR
 from openpyxl.styles import PatternFill
 from openpyxl.utils import column_index_from_string, get_column_letter
+from core.terminal_logging import safe_print as print
 
 CURRENT_COLUMN_OFFSET = 0
 CURRENT_ROW_OFFSET = 0
@@ -32,6 +33,34 @@ CURRENT_CALIBRATION_REPORT_PATH = None
 CURRENT_SELF_TEST_REPORT_PATH = None
 CURRENT_SELF_TEST_LOG_PATH    = None
 excel_lock = Lock()
+
+# Explicit result cells written during the active run, keyed by report path.
+_RESULT_ENTRIES_BY_REPORT = {}
+
+
+def _report_key(path):
+    return str(Path(path).resolve()).casefold()
+
+
+def _result_status(value):
+    """Normalize an explicit result-cell value, ignoring arbitrary text."""
+    text = str(value or "").strip().upper()
+    if text == "PASS":
+        return "PASS"
+    # A test may explicitly record ERROR as its result when measurement
+    # validation failed. Diagnostic prose containing ERROR/FAIL is not a
+    # result and must not override a later recovered PASS.
+    if text in {"FAIL", "ERROR"}:
+        return "FAIL"
+    return None
+
+
+def _is_test_result_column(ws, column):
+    return any(
+        str(ws.cell(row=row, column=column).value or "").strip().upper()
+        in {"PASS/FAIL", "PASS / FAIL"}
+        for row in range(1, ws.max_row + 1)
+    )
 
 # ✅ Ensure output dir exists before using it
 TEST_REPORT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -142,6 +171,7 @@ def create_model_report(model):
     # ✅ Copy template to writable output location
     shutil.copy(str(template_path), str(new_path))
     CURRENT_REPORT_PATH = str(new_path)
+    _RESULT_ENTRIES_BY_REPORT[_report_key(new_path)] = set()
 
     # ✅ Fix header/footer so openpyxl can parse it without stripping it
     try:
@@ -252,6 +282,9 @@ def rename_report(new_name: str) -> str:
 
         old_path.rename(new_path)
         CURRENT_REPORT_PATH = str(new_path)
+        tracked_results = _RESULT_ENTRIES_BY_REPORT.pop(_report_key(old_path), None)
+        if tracked_results is not None:
+            _RESULT_ENTRIES_BY_REPORT[_report_key(new_path)] = tracked_results
 
         with open(ACTIVE_FILE, "w") as f:
             f.write(CURRENT_REPORT_PATH)
@@ -262,36 +295,83 @@ def rename_report(new_name: str) -> str:
     except Exception as e:
         print(f"❌ Rename failed: {e}")
         return path
+
+
+def discard_active_report() -> bool:
+    """Delete the current uncommitted test workbook, if it is still temporary."""
+    global CURRENT_REPORT_PATH
+
+    path = get_active_report()
+    if not path:
+        return False
+
+    report_path = Path(path)
+    try:
+        resolved_path = report_path.resolve()
+        output_dir = TEST_REPORT_OUTPUT_DIR.resolve()
+        if (resolved_path.parent != output_dir
+                or not resolved_path.name.startswith("test_report_")):
+            print(f"Refusing to discard committed or external report: {report_path}")
+            return False
+
+        with excel_lock:
+            if resolved_path.exists():
+                resolved_path.unlink()
+            CURRENT_REPORT_PATH = None
+            if ACTIVE_FILE.exists():
+                active_path = ACTIVE_FILE.read_text().strip()
+                if active_path and Path(active_path).resolve() == resolved_path:
+                    ACTIVE_FILE.unlink()
+        print(f"Discarded uncommitted report: {resolved_path}")
+        return True
+    except Exception as exc:
+        print(f"Failed to discard uncommitted report {report_path}: {exc}")
+        return False
     
-def has_any_fail_in_report() -> bool:
-    """
-    Scan the active report workbook for any cell containing 'FAIL'.
-    Returns True if at least one FAIL found, False otherwise.
+def get_report_test_result() -> str | None:
+    """Read saved individual test-result entries and derive PASS or FAIL.
+
+    Only cells recorded by write_excel as explicit statuses in a PASS/FAIL
+    column participate. Diagnostic logs, notes and section labels are ignored.
+    None indicates that no valid individual result entries were saved/read.
     """
     path = get_active_report()
     if not path:
-        print("❌ No report path available for scanning")
-        return False
-
+        print("No report path available for test-result reading")
+        return None
     try:
         with excel_lock:
-            wb = load_workbook(path)
-            ws = wb.active
-
-            for row in ws.iter_rows():
-                for cell in row:
-                    if cell.value and str(cell.value).strip().upper() == "FAIL":
-                        print(f"❌ FAIL found at cell {cell.coordinate}")
-                        wb.close()
-                        return True
-
+            # Read literal saved result values. Formula caches can be stale or
+            # absent in openpyxl, so formulas are not authoritative outcomes.
+            wb = load_workbook(path, data_only=False)
+            tracked = _RESULT_ENTRIES_BY_REPORT.get(_report_key(path), set())
+            statuses = []
+            for coordinate in tracked:
+                for ws in wb.worksheets:
+                    cell = ws[coordinate]
+                    if _is_test_result_column(ws, cell.column):
+                        status = _result_status(cell.value)
+                        if status:
+                            statuses.append((coordinate, status))
+                        break
             wb.close()
-            print("✅ No FAIL found in report")
-            return False
+        if not statuses:
+            print("No saved individual test-result entries found")
+            return None
+        if any(status == "FAIL" for _, status in statuses):
+            failed = sorted(cell for cell, status in statuses if status == "FAIL")
+            print(f"Failed saved test-result cells: {', '.join(failed)}")
+            return "FAIL"
+        print(f"{len(statuses)} saved test-result entries passed")
+        return "PASS"
+    except Exception as exc:
+        print(f"Error reading saved test results: {exc}")
+        raise RuntimeError("Could not read saved test-result entries") from exc
 
-    except Exception as e:
-        print(f"❌ Error scanning report: {e}")
-        return False
+
+def has_any_fail_in_report() -> bool:
+    """Compatibility predicate backed by saved, explicitly written results."""
+    return get_report_test_result() == "FAIL"
 # =========================================================
 # WRITE TO EXCEL
 # =========================================================
@@ -300,35 +380,44 @@ def write_excel(cell, value):
     path = get_active_report()
     if not path:
         print("❌ No report path available for writing")
-        return
+        return False
 
     if callable(value):
         value = value()
 
     try:
+        written_result = _result_status(value)
         with excel_lock:
             wb = load_workbook(path)
             ws = wb.active
 
             existing = ws[cell].value
-            if existing and str(existing).upper() == "FAIL":
+            if _result_status(existing) == "FAIL":
                 print(f"⛔ Cannot overwrite FAIL in {cell}")
+                if _is_test_result_column(ws, ws[cell].column):
+                    _RESULT_ENTRIES_BY_REPORT.setdefault(_report_key(path), set()).add(cell)
                 wb.close()
-                return
+                return False
 
             print(f"✏ Writing → {cell} = {value}")
             ws[cell] = value
             # 🔴 APPLY RED FILL IF FAIL
-            if str(value).upper() == "FAIL":
+            if _result_status(value) == "FAIL":
                 ws[cell].fill = FAIL_FILL
             # # 🟢 PASS → GREEN
             # elif str(value).upper() == "PASS":
             #     ws[cell].fill = PASS_FILL
+            result_column = ws[cell].column
+            is_result_column = bool(written_result and _is_test_result_column(ws, result_column))
             wb.save(path)
             wb.close()
+            if is_result_column:
+                _RESULT_ENTRIES_BY_REPORT.setdefault(_report_key(path), set()).add(cell)
+            return True
 
     except Exception as e:
         print("❌ Excel write error:", e)
+        return False
 
 def write_excel_dynamic(base_cell, value):
 
@@ -356,7 +445,7 @@ def write_excel_dynamic(base_cell, value):
 def finalize_report():
     path = get_active_report()
     if not path:
-        return
+        return False
 
     try:
         with excel_lock:
@@ -364,8 +453,10 @@ def finalize_report():
             wb.save(path)
             wb.close()
             print(f"💾 FINAL REPORT SAVED: {path}")
+            return True
     except Exception as e:
         print("❌ Final save error:", e)
+        return False
         
 # =========================================================
 # SELF-TEST REPORT — CREATE / WRITE / FINALIZE / LOG

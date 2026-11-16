@@ -18,12 +18,40 @@ from tests import (
 )
 
 import time
+import threading
+import traceback
 from PyQt5.QtWidgets import QApplication
 from core.stm32_commands import STM32RelayController
 from core.paths import RESOURCES_DIR
-from devices.apx_analyzer import close_apx
+from psu.psu_helpers import ensure_psu_channel_off
+from devices.apx_analyzer import ensure_apx_generator_off_for_relay_reset
 
 from core.excel_logger import reset_column_offset, next_column, reset_row_offset, next_row
+from core.crash_diagnostics import event as crash_event
+
+def _run_inspectable(screen, run_test):
+    label = getattr(run_test, "__qualname__", getattr(run_test, "__name__", repr(run_test)))
+    started = time.perf_counter()
+    print(f"[INITIALIZATION] {label} start thread_id={threading.get_ident()}")
+    checkpoint = getattr(screen, "inspection_checkpoint", None)
+    try:
+        if checkpoint:
+            checkpoint()
+        result = run_test(screen)
+        if checkpoint:
+            checkpoint()
+    except Exception:
+        print(
+            f"[INITIALIZATION] {label} failed thread_id={threading.get_ident()} "
+            f"elapsed_ms={(time.perf_counter()-started)*1000:.1f}\n{traceback.format_exc()}"
+        )
+        raise
+    print(
+        f"[INITIALIZATION] {label} complete thread_id={threading.get_ident()} "
+        f"elapsed_ms={(time.perf_counter()-started)*1000:.1f}"
+    )
+    return result
+
 
 _CONNECTOR_IMAGES = {
     "J103": RESOURCES_DIR / "j103.jpeg",
@@ -55,14 +83,32 @@ _CONNECTOR_ORDER = ["J103", "J104", "J105", "J106", "J107"]
 # Relay reset helper
 # ---------------------------------------------------------------------------
 def _relay_reset(screen):
-    close_apx()
-    time.sleep(0.5)
+    """Verify CH1/APx generator OFF, then reset relays to the default state."""
     screen.check_abort()
+    if not ensure_psu_channel_off(getattr(screen, "psu_owner", None), 1):
+        screen.log_signal.emit("ERROR: PSU CH1 OFF could not be verified; relay reset skipped", True)
+        raise RuntimeError("PSU CH1 OFF could not be verified; unsafe to reset relays")
+    try:
+        ensure_apx_generator_off_for_relay_reset(screen)
+    except Exception as exc:
+        print(
+            f"[{time.strftime('%H:%M:%S')}] [APX] Relay reset precondition failed: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        screen.log_signal.emit(
+            "APx generator shutdown failed; Junction Box relay reset skipped.", True,
+        )
+        raise RuntimeError(
+            "APx generator shutdown failed; unsafe to reset Junction Box relays."
+        ) from exc
+    time.sleep(0.5)
+    print(f"[{time.strftime('%H:%M:%S')}] Starting intermediate relay switching")
     screen.log_signal.emit("Switching all Relays to Default state", False)
     if STM32RelayController.send_with_retry(STM32RelayController.set_default_states):
         screen.log_signal.emit("All relays successfully set to default states", False)
     else:
         screen.log_signal.emit("ERROR: Failed to set all relays to default states", True)
+        raise RuntimeError("Relay default-state reset failed - aborting test run")
     time.sleep(1)
 
 
@@ -80,58 +126,56 @@ def _run_user_norm(screen, connector, include_ps=True):
 
     screen.check_abort()
     if include_ps:
-        power_supply.run_norm(screen)
+        _run_inspectable(screen, power_supply.run_norm)
         time.sleep(1)
         screen.check_abort()
 
     screen.log_signal.emit("==========Commencing User Primary Intercom Channel test===========", False)
-    user_primary_ics_vol.run_norm(screen)
+    _run_inspectable(screen, user_primary_ics_vol.run_norm)
     time.sleep(1)
     screen.check_abort()
-    user_primary_ics_control.run_norm(screen)
+    _run_inspectable(screen, user_primary_ics_control.run_norm)
     time.sleep(1)
     screen.check_abort()
-    user_primary_ics_sonic.run_norm(screen)
+    _run_inspectable(screen, user_primary_ics_sonic.run_norm)
     time.sleep(1)
     screen.check_abort()
-    user_primary_tx_ptt.run_norm(screen)
+    _run_inspectable(screen, user_primary_tx_ptt.run_norm)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed User Primary Intercom Channel test===========", False)
 
     screen.log_signal.emit("==========Commencing User Private Intercom Channel test===========", False)
-    user_private_ics_vol.run_norm(screen)
+    _run_inspectable(screen, user_private_ics_vol.run_norm)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed User Private Intercom Channel test===========", False)
 
     screen.log_signal.emit("==========Commencing User Override Intercom Channel test===========", False)
-    user_override_ics_vol.run_norm(screen)
+    _run_inspectable(screen, user_override_ics_vol.run_norm)
     time.sleep(1)
     screen.check_abort()
 
     # CVR
     screen.log_signal.emit(f"Connecting the audio analyser input to CVR Connector {cvr_label}", False)
-    QApplication.processEvents()
     if STM32RelayController.send_with_retry(cvr_on):
         screen.log_signal.emit(f"{cvr_label} successfully Connected to CVR Connector", False)
     else:
         screen.log_signal.emit(f"ERROR: Failed to Connect {cvr_label} to CVR Connector", True)
-    QApplication.processEvents()
     time.sleep(1)
     screen.check_abort()
 
     user_override_cvr_output.run_norm(screen)
 
     screen.log_signal.emit(f"Disconnecting the audio analyser input to CVR Connector {cvr_label}", False)
-    QApplication.processEvents()
     if STM32RelayController.send_with_retry(cvr_off):
         screen.log_signal.emit(f"{cvr_label} successfully Disconnected from CVR Connector", False)
     else:
         screen.log_signal.emit(f"ERROR: Failed to Disconnect {cvr_label} from CVR Connector", True)
-    QApplication.processEvents()
     time.sleep(1)
     screen.check_abort()
+    if hasattr(screen, "inspection_checkpoint"):
+        screen.inspection_checkpoint()
     screen.log_signal.emit("==========Successfully Completed User Override Intercom Channel test===========", False)
 
     # TX — own row offset
@@ -140,7 +184,7 @@ def _run_user_norm(screen, connector, include_ps=True):
     reset_column_offset()
     if tx_row:
         next_row(tx_row)
-    user_transmit_tx_output.run_norm(screen)
+    _run_inspectable(screen, user_transmit_tx_output.run_norm)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed User Transmit Audio test===========", False)
@@ -151,7 +195,7 @@ def _run_user_norm(screen, connector, include_ps=True):
     reset_column_offset()
     if rx_row:
         next_row(rx_row)
-    user_recieve_rx_select.run_norm(screen)
+    _run_inspectable(screen, user_recieve_rx_select.run_norm)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed User Receive Audio test===========", False)
@@ -171,58 +215,58 @@ def _run_user_stby(screen, connector, include_ps=True):
 
     screen.check_abort()
     if include_ps:
-        power_supply.run_stby(screen)
+        _run_inspectable(screen, power_supply.run_stby)
         time.sleep(1)
         screen.check_abort()
+        if hasattr(screen, "inspection_checkpoint"):
+            screen.inspection_checkpoint()
 
     screen.log_signal.emit("==========Commencing User Primary Intercom Channel test===========", False)
-    user_primary_ics_vol.run_stby(screen)
+    _run_inspectable(screen, user_primary_ics_vol.run_stby)
     time.sleep(1)
     screen.check_abort()
-    user_primary_ics_control.run_stby(screen)
+    _run_inspectable(screen, user_primary_ics_control.run_stby)
     time.sleep(1)
     screen.check_abort()
-    user_primary_ics_sonic.run_stby(screen)
+    _run_inspectable(screen, user_primary_ics_sonic.run_stby)
     time.sleep(1)
     screen.check_abort()
-    user_primary_tx_ptt.run_stby(screen)
+    _run_inspectable(screen, user_primary_tx_ptt.run_stby)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed User Primary Intercom Channel test===========", False)
 
     screen.log_signal.emit("==========Commencing User Private Intercom Channel test===========", False)
-    user_private_ics_vol.run_stby(screen)
+    _run_inspectable(screen, user_private_ics_vol.run_stby)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed User Private Intercom Channel test===========", False)
 
     screen.log_signal.emit("==========Commencing User Override Intercom Channel test===========", False)
-    user_override_ics_vol.run_stby(screen)
+    _run_inspectable(screen, user_override_ics_vol.run_stby)
     time.sleep(1)
     screen.check_abort()
 
     # CVR
     screen.log_signal.emit(f"Connecting the audio analyser input to CVR Connector {cvr_label}", False)
-    QApplication.processEvents()
     if STM32RelayController.send_with_retry(cvr_on):
         screen.log_signal.emit(f"{cvr_label} successfully Connected to CVR Connector", False)
     else:
         screen.log_signal.emit(f"ERROR: Failed to Connect {cvr_label} to CVR Connector", True)
-    QApplication.processEvents()
     time.sleep(1)
     screen.check_abort()
 
     user_override_cvr_output.run_stby(screen)
 
     screen.log_signal.emit(f"Disconnecting the audio analyser input to CVR Connector {cvr_label}", False)
-    QApplication.processEvents()
     if STM32RelayController.send_with_retry(cvr_off):
         screen.log_signal.emit(f"{cvr_label} successfully Disconnected from CVR Connector", False)
     else:
         screen.log_signal.emit(f"ERROR: Failed to Disconnect {cvr_label} from CVR Connector", True)
-    QApplication.processEvents()
     time.sleep(1)
     screen.check_abort()
+    if hasattr(screen, "inspection_checkpoint"):
+        screen.inspection_checkpoint()
     screen.log_signal.emit("==========Successfully Completed User Override Intercom Channel test===========", False)
 
     # TX — own row offset
@@ -231,7 +275,7 @@ def _run_user_stby(screen, connector, include_ps=True):
     reset_column_offset()
     if tx_row:
         next_row(tx_row)
-    user_transmit_tx_output.run_stby(screen)
+    _run_inspectable(screen, user_transmit_tx_output.run_stby)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed User Transmit Audio test===========", False)
@@ -242,7 +286,7 @@ def _run_user_stby(screen, connector, include_ps=True):
     reset_column_offset()
     if rx_row:
         next_row(rx_row)
-    user_recieve_rx_select.run_stby(screen)
+    _run_inspectable(screen, user_recieve_rx_select.run_stby)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed User Receive Audio test===========", False)
@@ -257,28 +301,28 @@ def _run_ground_crew_norm(screen, row_offset=0):
     if row_offset:
         next_row(row_offset)
     screen.log_signal.emit("==========Commencing GROUND CREW PRIMARY INTERCOM CHANNEL test===========", False)
-    ground_crew_ics_volume.run_norm(screen)
+    _run_inspectable(screen, ground_crew_ics_volume.run_norm)
     time.sleep(1)
     screen.check_abort()
-    ground_crew_ics_limiter.run_norm(screen)
+    _run_inspectable(screen, ground_crew_ics_limiter.run_norm)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed GROUND CREW PRIMARY INTERCOM CHANNEL test===========", False)
 
     screen.log_signal.emit("==========Commencing GROUND CREW PRIVATE INTERCOM CHANNEL test===========", False)
-    ground_crew_private.run_norm(screen)
+    _run_inspectable(screen, ground_crew_private.run_norm)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed GROUND CREW PRIVATE INTERCOM CHANNEL test===========", False)
 
     screen.log_signal.emit("==========Commencing GROUND CREW OVERRIDE INTERCOM CHANNEL test===========", False)
-    ground_crew_override.run_norm(screen)
+    _run_inspectable(screen, ground_crew_override.run_norm)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed GROUND CREW OVERRIDE INTERCOM CHANNEL test===========", False)
 
     screen.log_signal.emit("==========Commencing GROUND CREW CVR OUTPUT LEVEL test===========", False)
-    ground_crew_cvr_output.run_norm(screen)
+    _run_inspectable(screen, ground_crew_cvr_output.run_norm)
     time.sleep(1)
     screen.log_signal.emit("==========Successfully Completed GROUND CREW CVR OUTPUT LEVEL test===========", False)
 
@@ -292,28 +336,28 @@ def _run_ground_crew_stby(screen, row_offset=0):
     if row_offset:
         next_row(row_offset)
     screen.log_signal.emit("==========Commencing GROUND CREW PRIMARY INTERCOM CHANNEL test===========", False)
-    ground_crew_ics_volume.run_stby(screen)
+    _run_inspectable(screen, ground_crew_ics_volume.run_stby)
     time.sleep(1)
     screen.check_abort()
-    ground_crew_ics_limiter.run_stby(screen)
+    _run_inspectable(screen, ground_crew_ics_limiter.run_stby)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed GROUND CREW PRIMARY INTERCOM CHANNEL test===========", False)
 
     screen.log_signal.emit("==========Commencing GROUND CREW PRIVATE INTERCOM CHANNEL test===========", False)
-    ground_crew_private.run_stby(screen)
+    _run_inspectable(screen, ground_crew_private.run_stby)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed GROUND CREW PRIVATE INTERCOM CHANNEL test===========", False)
 
     screen.log_signal.emit("==========Commencing GROUND CREW OVERRIDE INTERCOM CHANNEL test===========", False)
-    ground_crew_override.run_stby(screen)
+    _run_inspectable(screen, ground_crew_override.run_stby)
     time.sleep(1)
     screen.check_abort()
     screen.log_signal.emit("==========Successfully Completed GROUND CREW OVERRIDE INTERCOM CHANNEL test===========", False)
 
     screen.log_signal.emit("==========Commencing GROUND CREW CVR OUTPUT LEVEL test===========", False)
-    ground_crew_cvr_output.run_stby(screen)
+    _run_inspectable(screen, ground_crew_cvr_output.run_stby)
     time.sleep(1)
     screen.log_signal.emit("==========Successfully Completed GROUND CREW CVR OUTPUT LEVEL test===========", False)
 
@@ -332,16 +376,65 @@ def run_norm(screen):
       relay reset → box_init STBY → PS + user STBY → disconnect.
     """
 
+    # Initial operator setup must be confirmed before this sequence touches
+    # the relay controller, PSU, or Junction Box.
+    screen.check_abort()
+    screen.operator_event.clear()
+    screen.check_abort()
+    screen.show_popup_signal.emit(
+        "⚠ Operator Action Required",
+        "• Connect J61 Connector to J101 Connector using test cable.\n"
+        "• Connect J62 Connector to J102 Connector using test cable.\n"
+        "• Connect J64 Connector to J108 Connector using test cable.\n",
+        RESOURCES_DIR / "j101.png", "ok", None
+    )
+    screen.operator_event.wait()
+    time.sleep(1)
+    screen.check_abort()
+
+    screen.check_abort()
+    screen.operator_event.clear()
+    screen.check_abort()
+    screen.show_popup_signal.emit(
+        "⚠ Operator Action Required",
+        "• Connect J65 Connector to J101 Connector using test cable.\n"
+        "• Connect J66 Connector to J102 Connector using test cable.\n",
+        RESOURCES_DIR / "sbj101.png", "ok", None
+    )
+    screen.operator_event.wait()
+    time.sleep(1)
+    screen.check_abort()
+
+    screen.check_abort()
+    screen.operator_event.clear()
+    screen.check_abort()
+    screen.show_popup_signal.emit(
+        "⚠ Operator Action Required",
+        "• V/UHF 1 to SPARE 2 Rotate all knobs fully CCW (Counter Clockwise) and to OUT position .\n"
+        "• ADF1 to SPARE 5 Rotate all knobs fully CCW (Counter Clockwise) .\n"
+        "• ICS Volume Control fully CW (Clockwise) .\n"
+        "• VOS control CCW (Counter Clockwise) to HOT position .\n"
+        "• STBY/NORMAL switch to NORMAL.\n"
+        "• RAD PTT,SONIC and O/R are not illuminated .\n",
+        RESOURCES_DIR / "alh2.png", "acknowledge", None
+    )
+    screen.operator_event.wait()
+    time.sleep(0.5)
+    screen.check_abort()
+
     reset_column_offset()
     reset_row_offset()
 
     screen.log_signal.emit("========== STARTING FULL JUNCTION BOX TESTS ==========", False)
 
-        # ══════════════════════════════════════════
+    # ══════════════════════════════════════════
     #  GROUND CREW FIRST — cable on _CONNECTOR_ORDER[0]
     # ══════════════════════════════════════════
     first_connector = _CONNECTOR_ORDER[0]
 
+    crash_event("FIRST_JNBX_OPERATION_STARTED", screen=screen, mode="Junction Box",
+                registry=getattr(screen, "instrument_registry", None),
+                owner=getattr(screen, "psu_owner", None), operation="initial relay reset")
     _relay_reset(screen)
     screen.check_abort()
     screen.operator_event.clear()
@@ -357,31 +450,49 @@ def run_norm(screen):
     # ── POWER SUPPLY (once, J103) ──
     reset_row_offset()
     reset_column_offset()
-    box_init.run_init_jbox(screen)
+    _run_inspectable(screen, box_init.run_init_jbox)
     time.sleep(1)
-    power_supply.run_norm(screen)
+    _run_inspectable(screen, power_supply.run_norm)
     time.sleep(1)
     screen.check_abort()
+    
+    if STM32RelayController.send_with_retry(STM32RelayController.set_s24_off):
+        screen.log_signal.emit("S24 successfully switched to Down Position", False)
+    else:
+        screen.log_signal.emit("ERROR: Failed to switch S24 to Down Position", True)
+    time.sleep(0.6)
 
-    _relay_reset(screen)
-    box_init.run_init_jbox_stby(screen)
+    screen.operator_event.clear()
+    screen.show_popup_signal.emit(
+        "⚠ Operator Action Required",
+        "• Set STBY/NORMAL switch to STBY.\n",
+        RESOURCES_DIR / "stby.jpeg",
+        "ok",
+        None,
+    )
+
+    # Wait for operator confirmation.
+    screen.operator_event.wait()
+    screen.check_abort()
+
+    # Run Power Supply STBY without box initialization.
     time.sleep(1)
     reset_row_offset()
     reset_column_offset()
-    power_supply.run_stby(screen)
+    _run_inspectable(screen, power_supply.run_stby)
     time.sleep(1)
     screen.check_abort()
 
     # ── SS OFF (R1) ──
     _relay_reset(screen)
-    box_init.run_init_jbox(screen)
+    _run_inspectable(screen, box_init.run_init_jbox)
     time.sleep(1)
     screen.log_signal.emit("==========GROUND CREW TESTS — NORMAL MODE (SS OFF)==========", False)
     _run_ground_crew_norm(screen)
     screen.log_signal.emit("==========COMPLETED GROUND CREW TESTS IN NORMAL MODE (SS OFF)==========", False)
 
     _relay_reset(screen)
-    box_init.run_init_jbox_stby(screen)
+    _run_inspectable(screen, box_init.run_init_jbox_stby)
     time.sleep(1)
     screen.log_signal.emit("==========GROUND CREW TESTS — STANDBY MODE (SS OFF)==========", False)
     _run_ground_crew_stby(screen)
@@ -389,24 +500,22 @@ def run_norm(screen):
 
     # ── SS ON (R2) ──
     _relay_reset(screen)
-    box_init.run_init_jbox(screen)
+    _run_inspectable(screen, box_init.run_init_jbox)
     if STM32RelayController.send_with_retry(STM32RelayController.set_s27_on):
         screen.log_signal.emit("STBY SWITCH S27 successfully Connected", False)
     else:
         screen.log_signal.emit("ERROR: Failed to Connect STBY SWITCH S27", True)
-    QApplication.processEvents()
     time.sleep(0.5)
     screen.log_signal.emit("==========GROUND CREW TESTS — NORMAL MODE (SS ON)==========", False)
     _run_ground_crew_norm(screen, row_offset=44)
     screen.log_signal.emit("==========COMPLETED GROUND CREW TESTS IN NORMAL MODE (SS ON)==========", False)
 
     _relay_reset(screen)
-    box_init.run_init_jbox_stby(screen)
+    _run_inspectable(screen, box_init.run_init_jbox_stby)
     if STM32RelayController.send_with_retry(STM32RelayController.set_s27_on):
         screen.log_signal.emit("STBY SWITCH S27 successfully Connected", False)
     else:
         screen.log_signal.emit("ERROR: Failed to Connect STBY SWITCH S27", True)
-    QApplication.processEvents()
     time.sleep(0.5)
     screen.log_signal.emit("==========GROUND CREW TESTS — STANDBY MODE (SS ON)==========", False)
     _run_ground_crew_stby(screen, row_offset=44)
@@ -416,14 +525,14 @@ def run_norm(screen):
     screen.log_signal.emit(f"========== CONNECTOR {first_connector} ==========", False)
 
     _relay_reset(screen)
-    box_init.run_init_jbox(screen)
+    _run_inspectable(screen, box_init.run_init_jbox)
     time.sleep(1)
     screen.log_signal.emit(f"==========COMMENCING NORMAL MODE — {first_connector}==========", False)
     _run_user_norm(screen, first_connector, include_ps=False)
     screen.log_signal.emit(f"==========COMPLETED NORMAL MODE — {first_connector}==========", False)
 
     _relay_reset(screen)
-    box_init.run_init_jbox_stby(screen)
+    _run_inspectable(screen, box_init.run_init_jbox_stby)
     time.sleep(1)
     screen.log_signal.emit(f"==========COMMENCING STANDBY MODE — {first_connector}==========", False)
     _run_user_stby(screen, first_connector, include_ps=False)
@@ -447,8 +556,9 @@ def run_norm(screen):
     for connector in _CONNECTOR_ORDER[1:]:
         screen.log_signal.emit(f"========== CONNECTOR {connector} ==========", False)
 
-        _relay_reset(screen)
         screen.check_abort()
+        if hasattr(screen, "inspection_checkpoint"):
+            screen.inspection_checkpoint()
         screen.operator_event.clear()
         screen.show_popup_signal.emit(
             "⚠ Operator Action Required",
@@ -459,7 +569,7 @@ def run_norm(screen):
         time.sleep(1)
         screen.check_abort()
 
-        box_init.run_init_jbox(screen)
+        _run_inspectable(screen, box_init.run_init_jbox)
         time.sleep(1)
 
         screen.log_signal.emit(f"==========COMMENCING NORMAL MODE — {connector}==========", False)
@@ -468,7 +578,7 @@ def run_norm(screen):
 
         _relay_reset(screen)
 
-        box_init.run_init_jbox_stby(screen)
+        _run_inspectable(screen, box_init.run_init_jbox_stby)
         time.sleep(1)
 
         screen.log_signal.emit(f"==========COMMENCING STANDBY MODE — {connector}==========", False)

@@ -1,6 +1,26 @@
 import logging
 import pyvisa
 from typing import Optional, Dict, List
+from threading import Lock, RLock
+from functools import wraps
+
+
+# One lock for this physical device across Single Test, Full Test, startup,
+# recovery, monitoring helpers, and session close/replacement.
+OSC_IO_LOCK = RLock()
+OSC_RECOVERY_LOCK = Lock()
+# Exclusive ownership lease for the full lifetime of an Equipment Self Test.
+# Per-command OSC_IO_LOCK prevents interleaved VISA calls; this lease prevents
+# Device Monitor from replacing/closing the borrowed session between commands.
+OSC_SESSION_LOCK = RLock()
+
+
+def _serialized_osc_io(function):
+    @wraps(function)
+    def _wrapped(*args, **kwargs):
+        with OSC_IO_LOCK:
+            return function(*args, **kwargs)
+    return _wrapped
 
 """
 Robust Python-based oscilloscope communication module.
@@ -283,6 +303,7 @@ class OscilloscopeConnection:
             logger.debug(f"Failed to query IDN: {type(e).__name__}: {e}")
             return None
     
+    @_serialized_osc_io
     def discover_and_connect(self) -> bool:
         """
         Discover all VISA resources and connect to the first valid oscilloscope.
@@ -324,6 +345,13 @@ class OscilloscopeConnection:
             # 🚫 SKIP already claimed resources (DMM/PSU etc)
             if resource_string in self.claimed_visa_resources:
                 logger.info(f"[Skip] Resource already claimed by another device: {resource_string}")
+                continue
+
+            # 🚫 Never even OPEN a resource that isn't the Tektronix scope's VID.
+            # Opening/closing the PSU/DMM (Rigol 0x1AB1) from here can invalidate
+            # their live sessions. Same VID DeviceMonitor uses for the scope.
+            if "0x0699" not in resource_string.upper().replace("0X", "0x"):
+                logger.info(f"[Skip] Not a Tektronix VID, not opening: {resource_string}")
                 continue
 
             logger.info(f"\n[Discovery] Attempting resource: {resource_string}")
@@ -399,6 +427,7 @@ class OscilloscopeConnection:
         logger.error("=" * 70)
         return False
     
+    @_serialized_osc_io
     def _validate_communication(self) -> bool:
         """
         Validate communication with the connected oscilloscope.
@@ -430,26 +459,54 @@ class OscilloscopeConnection:
             logger.error(f"Communication validation failed: {e}")
             return False
     
+    @_serialized_osc_io
     def close(self) -> None:
         """Close the oscilloscope connection and cleanup resources."""
         if self.instrument:
+            instrument = self.instrument
             try:
-                self.instrument.close()
+                instrument.close()
                 logger.info("Oscilloscope connection closed")
+                try:
+                    from core.crash_diagnostics import event
+                    event("RESOURCE_HANDLE_CLOSED", resource_key="oscilloscope",
+                          handle_type=type(instrument).__name__)
+                except Exception:
+                    pass
             except Exception as e:
                 logger.error(f"Error closing connection: {e}")
+                try:
+                    from core.crash_diagnostics import event
+                    event("RESOURCE_HANDLE_CLOSE_FAILED", resource_key="oscilloscope",
+                          handle_type=type(instrument).__name__, error_type=type(e).__name__)
+                except Exception:
+                    pass
             finally:
                 self.instrument = None
         
         if self.rm:
+            resource_manager = self.rm
             try:
-                self.rm.close()
+                resource_manager.close()
                 logger.info("VISA ResourceManager closed")
+                try:
+                    from core.crash_diagnostics import event
+                    event("RESOURCE_MANAGER_CLOSED", resource_key="oscilloscope",
+                          manager_type=type(resource_manager).__name__)
+                except Exception:
+                    pass
             except Exception as e:
                 logger.error(f"Error closing ResourceManager: {e}")
+                try:
+                    from core.crash_diagnostics import event
+                    event("RESOURCE_MANAGER_CLOSE_FAILED", resource_key="oscilloscope",
+                          manager_type=type(resource_manager).__name__, error_type=type(e).__name__)
+                except Exception:
+                    pass
             finally:
                 self.rm = None
     
+    @_serialized_osc_io
     def send_scpi_command(self, command: str) -> None:
         """
         Send a SCPI command to the connected oscilloscope.
@@ -473,6 +530,7 @@ class OscilloscopeConnection:
             logger.error(f"Failed to send SCPI command '{command}': {e}")
             raise
     
+    @_serialized_osc_io
     def query_scpi_command(self, command: str) -> str:
         """
         Send a SCPI query command and retrieve the response.
@@ -504,10 +562,12 @@ class OscilloscopeConnection:
         """Get the identification information of the connected oscilloscope."""
         return self.identification
     
+    @_serialized_osc_io
     def is_connected(self) -> bool:
         """Check if an oscilloscope is currently connected."""
         return self.instrument is not None
 
+    @_serialized_osc_io
     def close_instrument_only(self) -> None:
         """
         Close only the instrument session — deliberately does NOT close
@@ -535,6 +595,7 @@ class OscilloscopeConnection:
                 self.instrument = None
         # Deliberately do NOT close self.rm here — see docstring.
 
+    @_serialized_osc_io
     def reconnect_specific(self, resource_string: str,
                             expected_manufacturer: str = None,
                             expected_model: str = None,
@@ -607,6 +668,7 @@ class OscilloscopeConnection:
                 pass
             return False
 
+    @_serialized_osc_io
     def autoset(self) -> bool:
         """
         If an oscilloscope is already connected, trigger its

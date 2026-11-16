@@ -36,6 +36,7 @@ _coordinator              = None
 _SKIP_OBSERVATIONS = {
     "NO DMM", "READ ERROR", "NO APX", "NO READING",
     "DMM NOT CONNECTED", "APX NOT CONNECTED",
+    "APX COMMUNICATION FAILURE",
 }
 
 _popup_section_title = ""
@@ -354,25 +355,31 @@ def _fmt_apx(v, unit="vrms"):
     return f"{v:.2f} Vrms"
 
 
-def _live_read_dmm(unit):
+def _live_read_dmm(unit, screen=None):
     try:
-        dmm = _dmm_module._dmm
-        if dmm is None: return None
+        if screen is None:
+            return None
         if unit == "voltage":
-            dmm.write(":FUNCtion:VOLTage:DC"); time.sleep(0.12)
-            return float(dmm.query(":MEASure:VOLTage:DC?").strip())
+            raw = _dmm_module.execute_dmm_operation(
+                screen,
+                lambda: _dmm_module._raw_voltage_query(settle_time=0.12),
+            )
         else:
-            dmm.write(":FUNCtion:RESistance"); time.sleep(0.12)
-            return float(dmm.query(":MEASure:RESistance?").strip())
+            raw = _dmm_module.execute_dmm_operation(
+                screen,
+                lambda: _dmm_module._raw_resistance_query(settle_time=0.12),
+            )
+        return float(raw)
     except Exception:
         return None
 
 
 def _live_read_apx(unit="vrms"):
+    apx_module = None
     try:
-        from devices.apx_analyzer import get_apx
+        import devices.apx_analyzer as apx_module
         from AudioPrecision.API import BenchModeMeterType
-        apx = get_apx()
+        apx = apx_module.get_apx_api()
         if apx is None: return None
         readings = list(apx.BenchMode.Meters.GetReadings(BenchModeMeterType.RmsLevelMeter))
         vrms = float(readings[0])
@@ -380,7 +387,9 @@ def _live_read_apx(unit="vrms"):
         if u == "mvrms": return vrms * 1000
         if u == "uvrms": return vrms * 1_000_000
         return vrms
-    except Exception:
+    except Exception as exc:
+        if apx_module is not None:
+            apx_module._mark_apx_session_unhealthy(exc)
         return None
 
 
@@ -405,13 +414,17 @@ def _handle_fail(original_fn, unit, label, min_val, max_val,
     # ── Turn generator ON for live monitoring ────────────────────────────
     if unit not in ("voltage", "resistance"):   # APX units only
         try:
-            from devices.apx_analyzer import get_apx
-            _apx = get_apx()
-            if _apx is not None:
-                _apx.BenchMode.Generator.On = True
-                time.sleep(0.5)   # brief settle before live readings start
+            import devices.apx_analyzer as apx_module
+            from core.apx_recovery import set_generator_requirement
+            set_generator_requirement("on")
+            result = apx_module.generator_control(screen, state="on")
+            if result is not True:
+                raise RuntimeError("APx generator ON was not confirmed")
+            time.sleep(0.5)   # brief settle before live readings start
         except Exception as e:
-            screen.log_signal.emit(f"[Tuning] Generator ON failed: {e}", True)
+            print(f"[TUNING] Generator ON failed: {type(e).__name__}: {e}")
+            screen.abort_event.set()
+            screen.check_abort()
 
     coord.open_tuning(label, unit, min_val, max_val)
 
@@ -421,7 +434,7 @@ def _handle_fail(original_fn, unit, label, min_val, max_val,
     def _live_loop():
         while (not stop_live.is_set() and not coord._tuning_done.is_set()
                and not screen.abort_event.is_set()):
-            val = _live_read_apx(unit) if is_apx else _live_read_dmm(unit)
+            val = _live_read_apx(unit) if is_apx else _live_read_dmm(unit, screen)
             if val is not None:
                 display = (_fmt_apx(val, unit) if is_apx
                            else (_fmt_voltage(val) if unit == "voltage"
@@ -436,6 +449,24 @@ def _handle_fail(original_fn, unit, label, min_val, max_val,
     stop_live.set(); t.join(timeout=1.0)
     coord.close_tuning()
     screen.check_abort()   # aborted while tuning: stop here, no retry, no generator calls
+
+    # The live operator-tuning phase has ended. Subsequent meter work requires
+    # the generator OFF; publish this before the command so recovery can safely
+    # resolve an interrupted OFF request from readback.
+    is_apx = unit not in ("voltage", "resistance")
+    if is_apx:
+        from core.apx_recovery import set_generator_requirement
+        set_generator_requirement("off")
+        try:
+            import devices.apx_analyzer as apx_module
+            apx_module.generator_control(screen, state="off")
+            if apx_module.read_generator_state() is not False:
+                raise RuntimeError("APx generator OFF was not confirmed after tuning")
+            time.sleep(1.0)   # let APx settle before retry fires
+        except Exception as e:
+            print(f"[TUNING] Generator OFF failed: {type(e).__name__}: {e}")
+            screen.abort_event.set()
+            screen.check_abort()
 
     # ── Check if operator used Ctrl+F Force Pass ──────────────────────────
     forced = coord._last_forced_value
@@ -453,26 +484,22 @@ def _handle_fail(original_fn, unit, label, min_val, max_val,
             f"[{label}]{obs} ({forced_status}) {status_icon}", False)
         if hasattr(screen, "register_test_result"):
             screen.register_test_result(forced_status)
+        if is_apx:
+            from core.apx_recovery import clear_generator_requirement
+            clear_generator_requirement()
         return {
             "value": round(forced, 2),
             "observation": f"{obs}",
             "result": forced_status
         }
 
-    # ── Turn generator OFF before retry ──────────────────────────────────
-    # read_apx_meter will do its own ON→settle→read→OFF sequence
-    if unit not in ("voltage", "resistance"):
-        try:
-            from devices.apx_analyzer import get_apx
-            _apx = get_apx()
-            if _apx is not None:
-                _apx.BenchMode.Generator.On = False
-                time.sleep(1.0)   # let APx settle before retry fires
-        except Exception as e:
-            screen.log_signal.emit(f"[Tuning] Generator OFF failed: {e}", True)
-
-    screen.log_signal.emit(f"🔁 Retrying: [{label}]", False)
-    retry = original_fn(*args, **kwargs)   # ← read_apx_meter handles ON/OFF here
+    print(f"[TUNING] Retrying: [{label}]")
+    try:
+        retry = original_fn(*args, **kwargs)   # read_apx_meter handles ON/OFF here
+    finally:
+        if is_apx:
+            from core.apx_recovery import clear_generator_requirement
+            clear_generator_requirement()
     if retry is None:
         retry = {"value": 0, "observation": "NO READING", "result": "FAIL"}
 
@@ -589,13 +616,13 @@ def install_tuning_hooks(screen):
         print("Tuning hooks installed (DMM + APX)")
     except Exception as e:
         print(
-            f"Tuning hooks installed (DMM only — APX hook failed: {e})")
+            f"[{time.strftime('%H:%M:%S')}] Tuning hooks installed (DMM only — APX hook failed: {e})")
     # ── APx crash recovery hooks (outer layer — must be last) ────────────
     try:
         from core.apx_recovery import install_apx_recovery_hooks
         install_apx_recovery_hooks(screen)
     except Exception as e:
-        print(f"APx recovery hooks skipped: {e}")
+        print(f"[{time.strftime('%H:%M:%S')}] [APX RECOVERY] Hooks skipped: {e}")
 
 def remove_tuning_hooks():
     global _original_read_voltage, _original_read_resistance, _original_read_apx_meter

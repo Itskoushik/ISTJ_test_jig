@@ -1,6 +1,11 @@
 import time
-from threading import Event, Lock
+import math
+import re
+from contextlib import contextmanager
+from datetime import datetime
+from threading import Event, Lock, local, current_thread, get_ident
 from core.dmm_discovery import discover_dmm
+from core.terminal_logging import safe_print
 
 # ============================================================================
 # MODULE STATE
@@ -21,10 +26,54 @@ _dmm_reconnect_lock = Lock()
 _dmm_ready_event = Event()
 _dmm_ready_event.set()
 
+# Run All Self Tests temporarily binds these callbacks to Device Monitor's
+# registry. Generic screens leave them unset and keep the legacy module API.
+_run_all_session_provider = None
+_run_all_session_publisher = None
+_run_all_listener_state_provider = None
+_operation_context = local()
+_dmm_recovery_owner = None
+
+_DMM_RETRY_ABORT_MESSAGE = (
+    "The Rigol DM3068 is not responding.\n\n"
+    "Please verify:\n"
+    "- DMM power is ON.\n"
+    "- USB-TMC cable is properly connected.\n"
+    "- DMM is detected by the computer.\n\n"
+    "Retry: Recover the DMM connection and repeat the interrupted measurement.\n\n"
+    "Abort: Stop the test."
+)
+
+
+def _report_dmm_read_error(screen, label, error, voltage=False):
+    kind = "voltage read" if voltage else "read"
+    screen._last_dmm_transport_error = f"{type(error).__name__}: {error}"
+    print(f"[DMM] {kind} error ({label}): {type(error).__name__}: {error}")
+    screen.log_signal.emit(f"DMM reading failed ({label}); see terminal diagnostics.", True)
+
+
+def _inspection_checkpoint_after_read(screen):
+    """Pause between completed DMM readings, never inside VISA I/O."""
+    pause = getattr(screen, "_inspection_pause", None)
+    checkpoint = getattr(screen, "inspection_checkpoint", None)
+    if pause is not None and pause.active and callable(checkpoint):
+        checkpoint()
+
 
 class DMMOperationAborted(Exception):
     """Raised when the operator aborts the test while DMM recovery is pending."""
-    pass
+    def __init__(self, message="TEST_ABORTED_BY_USER: DMM recovery aborted"):
+        super().__init__(message)
+
+
+def _request_test_abort(screen):
+    """Route a DMM Retry/Abort decision into the screen's normal abort path."""
+    event = getattr(screen, "abort_event", None)
+    if event is not None:
+        event.set()
+    signal = getattr(screen, "_dmm_abort_requested_signal", None)
+    if signal is not None:
+        signal.emit()
 
 
 # ============================================================================
@@ -59,6 +108,25 @@ def _abort_aware_wait(event: Event, screen, poll_interval: float = 0.1, timeout:
             return False
 
 
+def _request_dmm_retry_or_abort(screen, message: str) -> bool:
+    """Queue the existing GUI Retry/Abort popup and wait off the GUI thread."""
+    response = {"value": None}
+    decided = Event()
+
+    def _complete(result, _popup):
+        response["value"] = result
+        decided.set()
+
+    screen._queue_popup(
+        "DMM Connection Lost", message, None, "retry_abort", None,
+        callback=_complete,
+    )
+    if not _abort_aware_wait(decided, screen, timeout=600):
+        return False
+    # QDialog.Accepted is 1 (Retry); QDialog.Rejected is 0 (Abort).
+    return response["value"] == 1
+
+
 def _get_claimed_visa_resources(screen):
     """
     Best-effort VISA resource strings already owned by PSU/oscilloscope,
@@ -88,7 +156,7 @@ def _is_transport_error(exc: Exception) -> bool:
     True only for genuine DMM connectivity/transport failures (VISA I/O
     errors, lost USB, stale/invalid session, timeouts, etc). SCPI/command
     errors, malformed responses, and value-parsing problems are NOT
-    transport errors and must not trigger the reconnect workflow.
+    transport errors and must not trigger the retry workflow.
     """
     return any(tok in str(exc).lower() for tok in _TRANSPORT_ERROR_TOKENS)
 
@@ -96,15 +164,67 @@ def _is_transport_error(exc: Exception) -> bool:
 # ============================================================================
 # CONNECTION MANAGEMENT
 # ============================================================================
-def _close_dmm_handle():
-    global _dmm
+def _close_dmm_handle(expected_handle=None, expected_generation=None):
+    global _dmm, _rm
+    def _diagnose_close(handle, error=None, generation=None):
+        try:
+            from core.crash_diagnostics import event
+            event("RESOURCE_HANDLE_CLOSE_FAILED" if error else "RESOURCE_HANDLE_CLOSED",
+                  resource_key="dmm", resource_generation=generation,
+                  handle_type=type(handle).__name__,
+                  error_type=type(error).__name__ if error else None)
+        except Exception:
+            pass
+
     with _dmm_lock:
+        if _run_all_session_provider is not None:
+            session = _run_all_session_provider()
+            if (expected_handle is not None
+                    and (session.handle is not expected_handle
+                         or session.generation != expected_generation)):
+                _dmm = session.handle if session.connected else None
+                return False
+            handle = session.handle if session.connected else None
+            if handle is None:
+                _dmm = None
+                return False
+            updated = _run_all_session_publisher(
+                None,
+                expected_generation=session.generation,
+                resource_manager=None,
+                identity=session.identity,
+                error="DMM session retired after a transport failure",
+            )
+            if updated is None:
+                current = _run_all_session_provider()
+                _dmm = current.handle if current.connected else None
+                return False
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception as exc:
+                    _diagnose_close(handle, exc, session.generation)
+                else:
+                    _diagnose_close(handle, generation=session.generation)
+            _dmm = None
+            return True
+        if expected_handle is not None and _dmm is not expected_handle:
+            return False
         if _dmm is not None:
             try:
                 _dmm.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _diagnose_close(_dmm, exc, expected_generation)
+            else:
+                _diagnose_close(_dmm, generation=expected_generation)
             _dmm = None
+            return True
+        return False
+
+
+def _log_recovery_message(screen, message: str, error=False):
+    """Keep DMM reconnect diagnostics in the terminal; callers log results separately."""
+    print(message)
 
 
 def _recover_dmm(screen, context: str = "") -> bool:
@@ -114,10 +234,14 @@ def _recover_dmm(screen, context: str = "") -> bool:
     a failure while recovery is already underway waits abort-safely on
     _dmm_ready_event instead of showing a second popup.
 
-    Returns True once _dmm is a valid, freshly-verified connection.
+    On Retry, retires the failed session and delegates discovery, Rigol
+    validation, and publication to the same DMM-only helper used by
+    Equipment Self Test. Returns True only after a replacement (or a
+    concurrently recovered authoritative session) is available for the
+    interrupted operation to retry.
     Returns False if the operator aborted the test while waiting.
     """
-    global _dmm
+    global _dmm, _rm
 
     acquired = _dmm_reconnect_lock.acquire(blocking=False)
     if not acquired:
@@ -128,66 +252,91 @@ def _recover_dmm(screen, context: str = "") -> bool:
     try:
         _dmm_ready_event.clear()
 
-        print("[DMM] Closing stale VISA handle.")
-        _close_dmm_handle()
+        failed_session = getattr(_operation_context, "transaction_session", None)
+        with _dmm_lock:
+            current_handle = _current_dmm_locked()
+            current_session = (_run_all_session_provider()
+                               if _run_all_session_provider is not None else None)
+        failed_handle = (failed_session.handle if failed_session is not None
+                         else current_handle)
+        failed_generation = (failed_session.generation if failed_session is not None
+                             else getattr(current_session, "generation", None))
+        failed_identity = getattr(failed_session or current_session, "identity", None)
+        resource_manager = getattr(failed_session or current_session, "resource_manager", None)
+        if resource_manager is None:
+            resource_manager = _rm
+        _dmm_diagnostic(screen, "before DMM-only session recovery")
 
         if screen.abort_event.is_set():
-            screen.log_signal.emit("[DMM] Recovery cancelled because test abort was requested.", True)
+            _log_recovery_message(screen, "[DMM] Recovery cancelled because test abort was requested.", True)
             return False
 
-        screen.log_signal.emit(
-            f"[DMM] Connection lost{f' during {context}' if context else ''}.", True
-        )
+        print(f"[DMM] Connection lost{f' during {context}' if context else ''}.")
         print("[DMM] Waiting for operator confirmation.")
-
+        attempt = 0
         while True:
             if screen.abort_event.is_set():
-                screen.log_signal.emit("[DMM] Recovery cancelled because test abort was requested.", True)
+                _log_recovery_message(screen, "[DMM] Recovery cancelled because test abort was requested.", True)
                 return False
 
-            ev = Event()
-            screen._queue_popup(
-                "⚠ DMM Disconnected",
-                "The Digital Multimeter (DMM) is not connected or is not responding.\n\n"
-                "Please check the following:\n"
-                "  • DMM power switch is ON\n"
-                "  • DMM USB cable is properly connected\n"
-                "  • USB cable is firmly seated\n"
-                "  • DMM is powered and ready for measurement\n\n"
-                "Click OK after checking the above. The system will attempt "
-                "to reconnect to the DMM automatically.",
-                None, "ok", None,
-                callback=lambda result, popup: ev.set()
+            retry = _request_dmm_retry_or_abort(
+                screen, _DMM_RETRY_ABORT_MESSAGE,
             )
-
-            # Abort-aware: this is the wait that previously left the test
-            # thread stuck until thread.terminate() was forced.
-            confirmed = _abort_aware_wait(ev, screen, timeout=600)
-
-            if screen.abort_event.is_set():
-                screen.log_signal.emit("[DMM] Recovery cancelled because test abort was requested.", True)
+            if screen.abort_event.is_set() or not retry:
+                _log_recovery_message(screen, "[DMM] Operator aborted DMM recovery.", True)
                 return False
+            attempt += 1
 
-            if not confirmed:
-                screen.log_signal.emit("[DMM] Recovery cancelled — no operator response.", True)
-                return False
-
-            print("[DMM] Operator confirmed DMM is ready.")
-            print("[DMM] Starting fresh VISA discovery.")
-
-            claimed = _get_claimed_visa_resources(screen)
-            ok, msg, inst = discover_dmm(
-                exclude_resources=claimed,
-                log_fn=lambda m: print(m),
-            )
-            if ok:
+            # Capture the manager above before retirement: registry
+            # disconnection clears the handle while preserving DMM-only
+            # ownership. Retire only the handle that actually failed.
+            retired = _close_dmm_handle(
+                expected_handle=failed_handle,
+                expected_generation=failed_generation,
+            ) if failed_handle is not None else True
+            if failed_handle is not None and not retired:
                 with _dmm_lock:
-                    _dmm = inst
-                print("[DMM] Fresh DMM connection verified.")
-                print("[DMM] DMM successfully reconnected.")
-                return True
+                    current = _current_dmm_locked()
+                if current is not None and current is not failed_handle:
+                    print("[DMM] Another recovery published a replacement session.")
+                    return True
+                print("[DMM] Failed DMM session could not be retired; requesting operator decision again.")
+                failed_handle = current
+                failed_generation = None
 
-            screen.log_signal.emit(f"[DMM] Reconnect failed: {msg}", True)
+            with _dmm_lock:
+                disconnected_session = (
+                    _run_all_session_provider()
+                    if _run_all_session_provider is not None else None
+                )
+            expected_generation = getattr(disconnected_session, "generation", None)
+            recovered = _selftest_discover_rigol_usb(
+                screen,
+                recovery_lock_owned=True,
+                attempt=attempt,
+                expected_generation=expected_generation,
+                expected_identity=failed_identity,
+                resource_manager=resource_manager,
+            )
+            if recovered:
+                with _dmm_lock:
+                    recovered_handle = _current_dmm_locked()
+                if recovered_handle is not None and recovered_handle is not failed_handle:
+                    print(
+                        f"[DMM] Recovered DMM session published; retrying interrupted operation "
+                        f"with handle_id={id(recovered_handle)}."
+                    )
+                    return True
+            print(f"[DMM] DMM recovery attempt {attempt} failed; asking operator again.")
+            # A failed candidate is never published by the shared discovery
+            # helper. Refresh the generation so the next operator retry can
+            # publish against the current disconnected registry state.
+            failed_handle = None
+            failed_generation = None
+            if _run_all_session_provider is not None:
+                with _dmm_lock:
+                    current_session = _run_all_session_provider()
+                    expected_generation = current_session.generation
     finally:
         # Lock/event release happens FIRST and unconditionally, before any
         # logging that could itself throw — guarantees requirement that the
@@ -204,71 +353,312 @@ import pyvisa as _pyvisa
 _RIGOL_DMM_VID = "0x1AB1"   # Rigol vendor ID — matches the working candidate
                              # seen in the log: USB::0x1AB1::0x0C94::...::INSTR
 
-_selftest_dmm_reconnect_lock = Lock()
-_selftest_dmm_ready_event = Event()
-_selftest_dmm_ready_event.set()
+# Both paths share one recovery gate. Separate gates allowed a generic DMM
+# retry and a self-test discovery to open/replace sessions concurrently.
+_selftest_dmm_reconnect_lock = _dmm_reconnect_lock
+_selftest_dmm_ready_event = _dmm_ready_event
+
+
+def bind_run_all_session(session_provider, session_publisher,
+                         listener_state_provider=None):
+    """Bind Run All reads to Device Monitor's authoritative DMM session."""
+    global _run_all_session_provider, _run_all_session_publisher
+    global _run_all_listener_state_provider, _dmm
+    with _dmm_lock:
+        _run_all_session_provider = session_provider
+        _run_all_session_publisher = session_publisher
+        _run_all_listener_state_provider = listener_state_provider
+        session = session_provider()
+        _dmm = session.handle if session.connected else None
+
+
+def sync_run_all_session():
+    """Refresh the compatibility module reference from the bound registry."""
+    global _dmm
+    with _dmm_lock:
+        if _run_all_session_provider is None:
+            return None
+        session = _run_all_session_provider()
+        _dmm = session.handle if session.connected else None
+        return session
+
+
+def unbind_run_all_session():
+    """End Run All binding while retaining its final compatibility handle."""
+    global _run_all_session_provider, _run_all_session_publisher
+    global _run_all_listener_state_provider
+    with _dmm_lock:
+        if _run_all_session_provider is not None:
+            session = _run_all_session_provider()
+            globals()["_dmm"] = session.handle if session.connected else None
+        _run_all_session_provider = None
+        _run_all_session_publisher = None
+        _run_all_listener_state_provider = None
+
+
+def bind_instrument_registry(registry, session_publisher=None,
+                             listener_state_provider=None):
+    """Bind test-screen DMM operations to the application's DMM registry."""
+    if registry is None:
+        return False
+
+    def publish(handle, *, expected_generation, resource_manager=None,
+                identity=None, error=None):
+        current = registry.get("dmm")
+        if handle is None:
+            return registry.mark_disconnected(
+                "dmm", error or "DMM session retired after a transport failure",
+                expected_generation=expected_generation, clear_handle=True,
+            )
+        if session_publisher is not None:
+            return session_publisher(
+                handle, expected_generation=expected_generation,
+                resource_manager=resource_manager, identity=identity,
+            )
+        return registry.publish(
+            "dmm", handle, resource_name=getattr(handle, "resource_name", None),
+            identity=identity, resource_manager=resource_manager or current.resource_manager,
+            resource_manager_owner=(current.resource_manager_owner
+                                   if resource_manager is current.resource_manager
+                                   else "DMM guarded recovery"),
+            io_lock=_dmm_lock, expected_generation=expected_generation,
+        )
+
+    bind_run_all_session(lambda: registry.get("dmm"), publish,
+                         listener_state_provider)
+    return True
+
+
+def _current_dmm_locked():
+    """Return the current handle; caller must hold _dmm_lock."""
+    global _dmm
+    if _run_all_session_provider is not None:
+        session = _run_all_session_provider()
+        _dmm = session.handle if session.connected else None
+        if getattr(_operation_context, "screen", None) is not None:
+            _operation_context.transaction_session = session
+    elif getattr(_operation_context, "screen", None) is not None:
+        _operation_context.transaction_session = None
+    return _dmm
+
+
+@contextmanager
+def _dmm_io_guard(screen=None):
+    """Acquire DMM I/O lock cooperatively during a self-test operation."""
+    screen = screen or getattr(_operation_context, "screen", None)
+    if screen is None or not hasattr(screen, "abort_event"):
+        _dmm_lock.acquire()
+    else:
+        while not _dmm_lock.acquire(timeout=0.05):
+            if screen.abort_event.is_set():
+                raise DMMOperationAborted()
+        if screen.abort_event.is_set():
+            _dmm_lock.release()
+            raise DMMOperationAborted()
+    try:
+        yield
+    finally:
+        _dmm_lock.release()
+
+
+def _dmm_diagnostic(screen, stage, exc=None, attempt=None, candidate=None):
+    """Write failure context to the terminal without adding recovery noise to the UI log."""
+    try:
+        provider = _run_all_session_provider
+        session = provider() if provider is not None else None
+        transaction = getattr(_operation_context, "transaction_session", None)
+        diagnostic_session = transaction if transaction is not None else session
+        handle = diagnostic_session.handle if diagnostic_session is not None else _dmm
+        listeners = (_run_all_listener_state_provider()
+                     if _run_all_listener_state_provider is not None else [])
+        details = [
+            f"time={datetime.now().isoformat(timespec='milliseconds')}",
+            f"device={getattr(screen, '_current_device_name', 'unknown')}",
+            f"requester={type(screen).__name__}",
+            f"operation={getattr(_operation_context, 'name', 'connection/recovery')}",
+            f"stage={stage}",
+            f"handle_id={id(handle) if handle is not None else None}",
+            f"resource={getattr(handle, 'resource_name', None)}",
+            f"registry_generation={getattr(diagnostic_session, 'generation', None)}",
+            f"resource_manager_id={id(diagnostic_session.resource_manager) if diagnostic_session and diagnostic_session.resource_manager is not None else None}",
+            f"visa_backend={type(getattr(diagnostic_session.resource_manager, 'visalib', None)).__name__ if diagnostic_session and diagnostic_session.resource_manager is not None else None}",
+            f"listener={listeners}",
+            f"recovery_owner={_dmm_recovery_owner}",
+            f"attempt={attempt}",
+        ]
+        if candidate is not None:
+            details.append(f"candidate={candidate}")
+        if exc is not None:
+            details.extend((
+                f"exception_type={type(exc).__name__}",
+                f"exception={exc!r}",
+                f"exception_args={getattr(exc, 'args', None)!r}",
+                f"visa_status={getattr(exc, 'error_code', None)!r}",
+            ))
+        print("[DMM DIAG] " + " ".join(details))
+    except Exception:
+        pass
 
 
 def _selftest_probe_existing_handle(screen) -> bool:
     """Lightweight liveness check on the existing _dmm handle — a single
     cheap query, no close/reopen. True only if it actually answers."""
-    global _dmm
-    if _dmm is None:
-        return False
+    _operation_context.status_clear_error = None
     try:
-        with _dmm_lock:
-            _dmm.write(":FUNCtion:VOLTage:DC")
+        with _dmm_io_guard(screen):
+            dmm = _current_dmm_locked()
+            if dmm is None:
+                return False
+            try:
+                dmm.write("*CLS")
+            except Exception as exc:
+                _operation_context.status_clear_error = exc
+                raise
+            dmm.write(":FUNCtion:VOLTage:DC")
             time.sleep(0.1)
-            _dmm.query(":MEASure:VOLTage:DC?")
+            dmm.query(":MEASure:VOLTage:DC?")
         print("[DMM][SELF-TEST] Existing DMM handle verified ✓")
         return True
     except Exception as e:
         # Not a failure yet — falling through to discovery is the normal
         # next step, so terminal only.
         print(f"[DMM][SELF-TEST] Existing handle unusable ({e}) — will search.")
+        _dmm_diagnostic(screen, "existing-handle validation", e)
         return False
 
 
-def _selftest_discover_rigol_usb(screen) -> bool:
-    """USB-only Rigol discovery. Never touches ASRL/serial resources and
-    never probes non-Rigol USB VISA resources (PSU, oscilloscope, etc.)."""
-    global _dmm
-    try:
-        rm = _pyvisa.ResourceManager()
-        resources = rm.list_resources()
-    except Exception as e:
-        msg = f"[DMM][SELF-TEST] VISA resource list failed: {e}"
-        screen.log_signal.emit(msg, True)
+def _matches_expected_dmm(candidate_identity, expected_identity):
+    """Keep recovery bound to the previously validated Rigol model/serial."""
+    candidate = [part.strip().upper() for part in candidate_identity.split(",")]
+    expected = ([part.strip().upper() for part in expected_identity.split(",")]
+                if expected_identity else [])
+    if (len(candidate) < 2 or "RIGOL" not in candidate[0]
+            or not candidate[1].startswith("DM3068")):
         return False
+    if len(expected) >= 3 and expected[2]:
+        return len(candidate) >= 3 and candidate[2] == expected[2]
+    return True
 
-    candidates = [r for r in resources if r.startswith("USB") and _RIGOL_DMM_VID in r]
-    if not candidates:
-        msg = "[DMM][SELF-TEST] No Rigol USB candidates found."
-        screen.log_signal.emit(msg, True)
-        return False
 
-    print(f"[DMM][SELF-TEST] Searching USB Rigol DMM resources only... {candidates}")
-
-    for res in candidates:
+def _discover_current_dmm(screen, resource_manager=None, expected_identity=None,
+                          clear_status=False):
+    """Enumerate fresh VISA addresses and open only DMM-filtered candidates."""
+    global _rm
+    manager = resource_manager if resource_manager is not None else _rm
+    if manager is None:
         try:
-            inst = rm.open_resource(res)
-            idn = inst.query("*IDN?").strip()
-            if "RIGOL" in idn.upper():
-                with _dmm_lock:
-                    _dmm = inst
-                print(f"[DMM][SELF-TEST] Rigol DMM verified ✓ ({res})")
-                return True
-            inst.close()
-        except Exception as e:
-            # Individual candidate rejection is expected discovery noise,
-            # not a failure — terminal only.
-            print(f"[DMM][SELF-TEST] Candidate {res} rejected: {e}")
+            manager = _pyvisa.ResourceManager()
+        except Exception as exc:
+            return False, f"DMM ResourceManager creation failed: {exc}", None, None
+        _rm = manager
 
-    # No candidate worked — this IS a failure, goes to GUI log.
-    msg = "[DMM][SELF-TEST] No working Rigol DMM found among USB candidates."
-    screen.log_signal.emit(msg, True)
-    return False
+    def scan(rm):
+        return discover_dmm(
+            exclude_resources=_get_claimed_visa_resources(screen),
+            log_fn=print, clear_status=clear_status,
+            resource_manager=rm, expected_identity=expected_identity,
+        )
 
+    ok, message, handle = scan(manager)
+    if not ok and message.startswith("DMM VISA error:"):
+        # The DMM's manager failed enumeration. Replace only this manager;
+        # no manager or handle owned by another instrument is touched.
+        print(f"[DMM] Existing DMM ResourceManager failed; replacing it: {message}")
+        try:
+            manager = _pyvisa.ResourceManager()
+        except Exception as exc:
+            return False, f"DMM ResourceManager recreation failed: {exc}", None, None
+        _rm = manager
+        ok, message, handle = scan(manager)
+    if ok:
+        actual_address = getattr(handle, "resource_name", None)
+        print(f"[DMM] Dynamically discovered DMM address: {actual_address}")
+    elif "No Rigol DMM detected" in message or "No VISA resources" in message:
+        print("[DMM] No matching Rigol DMM candidate was found in the current VISA resource list.")
+    else:
+        print(f"[DMM] Candidate discovery failed: {message}")
+    return ok, message, handle, manager
+
+
+def _selftest_discover_rigol_usb(
+    screen, *, recovery_lock_owned=False, attempt=None,
+    expected_generation=None, expected_identity=None,
+    resource_manager=None,
+) -> bool:
+    """Rediscover, validate and publish a current DMM USB-TMC candidate."""
+    global _dmm, _rm, _dmm_recovery_owner
+    owns_lock = recovery_lock_owned
+    if not owns_lock:
+        owns_lock = _dmm_reconnect_lock.acquire(blocking=False)
+        if not owns_lock:
+            _dmm_diagnostic(screen, "waiting for another DMM recovery", attempt=attempt)
+            if not _abort_aware_wait(_dmm_ready_event, screen, timeout=600):
+                return False
+            return _selftest_probe_existing_handle(screen)
+        _dmm_ready_event.clear()
+        _dmm_recovery_owner = f"{current_thread().name}:{get_ident()}"
+
+    # Snapshot generation before discovery so a concurrent publication
+    # cannot make a stale candidate appear current merely by finishing late.
+    if expected_generation is None and _run_all_session_provider is not None:
+        expected_generation = _run_all_session_provider().generation
+
+    try:
+        session = (_run_all_session_provider()
+                   if _run_all_session_provider is not None else None)
+        expected = expected_identity or (session.identity if session is not None else None)
+        manager = resource_manager or (
+            session.resource_manager if session is not None else None
+        ) or _rm
+        ok, message, candidate, manager = _discover_current_dmm(
+            screen, manager, expected_identity=expected, clear_status=True,
+        )
+        if not ok or candidate is None:
+            _dmm_diagnostic(screen, "dynamic DMM discovery", RuntimeError(message),
+                            attempt=attempt)
+            return False
+
+        resource_name = getattr(candidate, "resource_name", None)
+        candidate_timeout = getattr(candidate, "timeout", None)
+        identity = candidate.query("*IDN?").strip()
+        if not _matches_expected_dmm(identity, expected):
+            _dmm_diagnostic(
+                screen, "identity mismatch", attempt=attempt,
+                candidate=(f"resource={resource_name} handle_id={id(candidate)} "
+                           f"expected_identity={expected!r} candidate_identity={identity!r}"),
+            )
+            try:
+                candidate.close()
+            except Exception:
+                pass
+            return False
+        if screen.abort_event.is_set():
+            candidate.close()
+            return False
+
+        with _dmm_lock:
+            if _run_all_session_publisher is not None:
+                published = _run_all_session_publisher(
+                    candidate, expected_generation=expected_generation,
+                    resource_manager=manager, identity=identity,
+                )
+                if published is None:
+                    current = _run_all_session_provider()
+                    _dmm = current.handle if current.connected else None
+                    try:
+                        candidate.close()
+                    except Exception:
+                        pass
+                    return current.connected
+            _dmm = candidate
+            _rm = manager
+        print(f"[DMM][SELF-TEST] Rigol DMM verified at dynamically discovered address: {resource_name}")
+        return True
+    finally:
+        if owns_lock and not recovery_lock_owned:
+            _dmm_recovery_owner = None
+            _dmm_ready_event.set()
+            _dmm_reconnect_lock.release()
 
 def ensure_dmm_connected_for_self_test(screen) -> bool:
     """
@@ -282,7 +672,22 @@ def ensure_dmm_connected_for_self_test(screen) -> bool:
     if _selftest_probe_existing_handle(screen):
         return True
 
+    status_clear_error = getattr(_operation_context, "status_clear_error", None)
+    if status_clear_error is not None:
+        session = (_run_all_session_provider()
+                   if _run_all_session_provider is not None else None)
+        if session is not None and session.connected and session.handle is not None:
+            if _is_transport_error(status_clear_error):
+                # This is a genuine transport failure, so use the established
+                # recovery path. Non-transport *CLS failures leave the active
+                # authoritative handle open and report validation failure.
+                return _selftest_recover_dmm(screen)
+            _dmm_diagnostic(screen, "status clear (*CLS) on active session",
+                            status_clear_error)
+            return False
+
     print("[DMM][SELF-TEST] Existing DMM handle unavailable.")
+    _close_dmm_handle()
 
     if _selftest_discover_rigol_usb(screen):
         print("[DMM][SELF-TEST] DMM ready for self-test ✓")
@@ -295,16 +700,24 @@ def read_resistance_for_self_test(screen, label="Resistance", min_val=None, max_
     """Same logic/return shape as read_resistance(), routed through the
     self-test-only connect/recover path instead of the generic one."""
     try:
-        raw = execute_dmm_operation_for_self_test(screen, _raw_resistance_query)
+        raw = execute_dmm_operation_for_self_test(
+            screen,
+            lambda: _raw_resistance_query(clear_status=True),
+            operation_name=f"{label} resistance",
+        )
     except DMMOperationAborted:
         screen.log_signal.emit(f"❌ DMM unavailable — {label} not recorded", True)
         return {"value": 0, "observation": "NO DMM", "result": "FAIL"}
     except Exception as e:
-        screen.log_signal.emit(f"DMM read error ({label}): {str(e)}", True)
+        _report_dmm_read_error(screen, label, e)
+        if hasattr(screen, "register_test_result"):
+            screen.register_test_result("FAIL")
         return {"value": 0, "observation": "READ ERROR", "result": "FAIL"}
 
     try:
         measured = float(raw)
+        if not math.isfinite(measured):
+            raise ValueError(f"non-finite resistance measurement: {raw!r}")
         min_ohm = _to_ohms(min_val)
         max_ohm = _to_ohms(max_val)
         display_val = _format_resistance(measured)
@@ -338,215 +751,195 @@ def read_resistance_for_self_test(screen, label="Resistance", min_val=None, max_
         return {"value": measured, "observation": display_val, "result": result_text}
 
     except Exception as e:
-        screen.log_signal.emit(f"DMM read error ({label}): {str(e)}", True)
+        _report_dmm_read_error(screen, label, e)
+        if hasattr(screen, "register_test_result"):
+            screen.register_test_result("FAIL")
         return {"value": 0, "observation": "READ ERROR", "result": "FAIL"}
 
 def _selftest_recover_dmm(screen) -> bool:
-    """Operator-gated recovery, USB-Rigol-only rediscovery. Structurally
-    mirrors _recover_dmm but never calls discover_dmm() (which scans ASRL)."""
-    acquired = _selftest_dmm_reconnect_lock.acquire(blocking=False)
-    if not acquired:
-        _abort_aware_wait(_selftest_dmm_ready_event, screen, timeout=600)
-        return _dmm is not None and not screen.abort_event.is_set()
+    """Use the shared operator-gated DMM recovery used by every test flow."""
+    return _recover_dmm(screen, context="Equipment Self-Test measurement")
 
+
+def execute_dmm_operation_for_self_test(
+    screen, operation, operation_name=None,
+):
+    """Execute one Run All DMM operation against the registered session."""
+    previous_screen = getattr(_operation_context, "screen", None)
+    previous_name = getattr(_operation_context, "name", None)
+    _operation_context.screen = screen
+    _operation_context.name = operation_name or getattr(operation, "__name__", "DMM operation")
     try:
-        _selftest_dmm_ready_event.clear()
-        while True:
-            if screen.abort_event.is_set():
-                return False
-
-            ev = Event()
-            screen._queue_popup(
-                "⚠ DMM Disconnected",
-                "The Digital Multimeter (DMM) is not connected or is not responding.\n\n"
-                "Please check the DMM power/USB connection, then click OK.",
-                None, "ok", None,
-                callback=lambda result, popup: ev.set()
-            )
-            confirmed = _abort_aware_wait(ev, screen, timeout=600)
-            if screen.abort_event.is_set() or not confirmed:
-                return False
-
-            if _selftest_discover_rigol_usb(screen):
-                return True
-            screen.log_signal.emit("[DMM][SELF-TEST] Reconnect attempt failed — retrying.", True)
+        return _execute_dmm_operation_for_self_test(screen, operation)
     finally:
-        _selftest_dmm_ready_event.set()
-        _selftest_dmm_reconnect_lock.release()
+        _operation_context.screen = previous_screen
+        _operation_context.name = previous_name
+        _operation_context.diagnostic_started = False
 
 
-def execute_dmm_operation_for_self_test(screen, operation):
-    """
-    Self-test-only connect/read path.
-
-    Phase 1 — silent, no operator popup: up to SILENT_ATTEMPTS tries,
-    each one reusing/rediscovering the DMM handle (log lines only) and
-    then attempting the actual read.
-
-    Phase 2 — once all silent attempts are exhausted, escalate to the
-    "DMM Disconnected — check power/USB" popup on THIS SAME reading, and
-    keep showing that popup / retrying after each operator confirmation
-    until the reading actually succeeds or the operator aborts the test.
-    A reconnect that "succeeds" (device found) does not guarantee the
-    measurement itself will — if the retried read fails again, loop back
-    to the popup instead of silently failing the reading.
-    """
-    SILENT_ATTEMPTS = 3
+def _execute_dmm_operation_for_self_test(screen, operation):
+    """Prompt after a transport failure, recover, then retry this operation."""
+    silent_attempts = 1
     last_exc = None
 
-    # ── Phase 1: silent attempts, no popup ──────────────────────────────
-    for attempt in range(1, SILENT_ATTEMPTS + 1):
-        if _dmm is None:
-            reconnected = (
-                _selftest_probe_existing_handle(screen)
-                or _selftest_discover_rigol_usb(screen)
-            )
-            if not reconnected:
-                print(f"[DMM][SELF-TEST] Silent reconnect attempt "
-                      f"{attempt}/{SILENT_ATTEMPTS} failed — no DMM handle.")
-                continue   # next silent attempt
+    def run_operation():
+        if screen.abort_event.is_set():
+            raise DMMOperationAborted()
+        _operation_context.transaction_session = None
+        if not getattr(_operation_context, "diagnostic_started", False):
+            _dmm_diagnostic(screen, "before self-test measurement")
+            _operation_context.diagnostic_started = True
+        result = operation()
+        if screen.abort_event.is_set():
+            raise DMMOperationAborted()
+        return result
 
+    for attempt in range(1, silent_attempts + 1):
+        if screen.abort_event.is_set():
+            raise DMMOperationAborted()
+        with _dmm_io_guard():
+            current = _current_dmm_locked()
+        if current is None:
+            if not (_selftest_probe_existing_handle(screen)
+                    or _selftest_discover_rigol_usb(screen, attempt=attempt)):
+                print(f"[DMM][SELF-TEST] Silent reconnect attempt {attempt}/"
+                      f"{silent_attempts} failed ? no DMM handle.")
+                continue
         try:
-            return operation()
+            return run_operation()
         except DMMOperationAborted:
             raise
         except Exception as exc:
             if not _is_transport_error(exc):
+                _dmm_diagnostic(screen, "measurement operation", exc, attempt=attempt)
                 raise
             last_exc = exc
-            print(f"[DMM][SELF-TEST] Silent attempt {attempt}/{SILENT_ATTEMPTS} "
-                  f"failed: {exc}")
-            # Force a fresh handle for the next silent attempt instead of
-            # retrying the same stale/dead one.
-            _close_dmm_handle()
-            continue
+            _dmm_diagnostic(screen, "measurement operation", exc, attempt=attempt)
+            print(f"[DMM][SELF-TEST] Measurement attempt {attempt}/{silent_attempts} failed: {exc}")
 
-    # ── Phase 2: all silent attempts exhausted — operator popup, looped ──
-    # (Terminal-only diagnostic; the popup itself is the operator-facing
-    # notification, so no separate GUI log line here.)
-    print(f"[DMM][SELF-TEST] DMM unresponsive after {SILENT_ATTEMPTS} silent "
+    print(f"[DMM][SELF-TEST] DMM unresponsive after {silent_attempts} silent "
           f"attempts{f' ({last_exc})' if last_exc else ''}.")
-
+    recovery_attempt = 0
     while True:
-        if not _selftest_recover_dmm(screen):
+        if screen.abort_event.is_set() or not _selftest_recover_dmm(screen):
             raise DMMOperationAborted()
-
+        recovery_attempt += 1
         print("[DMM][SELF-TEST] Retrying measurement after operator confirmation...")
         try:
-            return operation()
+            return run_operation()
         except DMMOperationAborted:
             raise
         except Exception as exc:
             if not _is_transport_error(exc):
+                _dmm_diagnostic(screen, "measurement after recovery", exc,
+                                attempt=recovery_attempt)
                 raise
-            screen.log_signal.emit(
-                f"[DMM][SELF-TEST] Measurement still failing after reconnect "
-                f"({exc}) — showing recovery popup again.", True
-            )
-            _close_dmm_handle()
-            continue   # show popup again, retry again
-        except DMMOperationAborted:
-            raise
-        except Exception as exc2:
-            if not _is_transport_error(exc2):
-                raise
-            # Quiet reuse/USB-discovery reconnect above didn't actually fix
-            # the link — the retried read failed too. Escalate straight to
-            # the operator-facing popup recovery on THIS SAME reading,
-            # instead of silently giving up and only showing the popup
-            # when the next relay's read happens to fail as well.
-            if not _selftest_recover_dmm(screen):
-                raise DMMOperationAborted()
-            print("[DMM][SELF-TEST] Retrying measurement after popup recovery...")
-            return operation()
-
+            _dmm_diagnostic(screen, "measurement after recovery", exc,
+                            attempt=recovery_attempt)
+            print(f"[DMM][SELF-TEST] Measurement still failing after reconnect: {exc}")
 
 def read_voltage_for_self_test(screen, label="Voltage", min_val=None, max_val=None):
-    """Same logic/return shape as read_voltage(), routed through the
-    self-test-only connect/recover path instead of the generic one."""
+    """Read and validate voltage for Equipment Self Test."""
     try:
-        raw = execute_dmm_operation_for_self_test(screen, _raw_voltage_query)
+        raw = execute_dmm_operation_for_self_test(
+            screen,
+            lambda: _raw_voltage_query(clear_status=True),
+            operation_name=f"{label} voltage",
+        )
     except DMMOperationAborted:
-        screen.log_signal.emit(f"❌ DMM unavailable — {label} not recorded", True)
+        screen.log_signal.emit(f"\u274c DMM unavailable \u2014 {label} not recorded", True)
         return {"value": 0, "observation": "NO DMM", "result": "FAIL"}
-    except Exception as e:
-        screen.log_signal.emit(f"DMM read error ({label}): {str(e)}", True)
+    except Exception as exc:
+        _report_dmm_read_error(screen, label, exc)
         return {"value": 0, "observation": "READ ERROR", "result": "FAIL"}
 
-    # ── identical parsing/range-check logic to read_voltage() from here ──
-    measured = float(raw)
-    min_v = _to_volts(min_val)
-    max_v = _to_volts(max_val)
-    display_val = _format_voltage(measured)
-    status = True
-    if min_v is not None and measured < min_v:
-        status = False
-    if max_v is not None and measured > max_v:
-        status = False
+    try:
+        measured = float(raw)
+        if not math.isfinite(measured):
+            raise ValueError(f"non-finite voltage measurement: {raw!r}")
+        min_v = _to_volts(min_val)
+        max_v = _to_volts(max_val)
+        display_val = _format_voltage(measured)
+        status = ((min_v is None or measured >= min_v)
+                  and (max_v is None or measured <= max_v))
 
-    range_txt = ""
-    if min_v is not None and max_v is not None:
-        range_txt = f"(Range {_format_voltage(min_v)} - {_format_voltage(max_v)})"
-    elif min_v is not None:
-        range_txt = f"(>{_format_voltage(min_v)})"
-    elif max_v is not None:
-        range_txt = f"(<{_format_voltage(max_v)})"
+        range_txt = ""
+        if min_v is not None and max_v is not None:
+            range_txt = f"(Range {_format_voltage(min_v)} - {_format_voltage(max_v)})"
+        elif min_v is not None:
+            range_txt = f"(>{_format_voltage(min_v)})"
+        elif max_v is not None:
+            range_txt = f"(<{_format_voltage(max_v)})"
 
-    result_text = "PASS" if status else "FAIL"
-    if hasattr(screen, "register_test_result"):
-        screen.register_test_result(result_text)
-    screen.log_signal.emit(
-        f"{label}: {display_val} {range_txt}  {result_text} {'✅' if status else '❌'}", not status
-    )
-    return {"value": measured, "observation": display_val, "result": result_text}
+        result_text = "PASS" if status else "FAIL"
+        result_icon = "\u2705" if status else "\u274c"
+        if hasattr(screen, "register_test_result"):
+            screen.register_test_result(result_text)
+        screen.log_signal.emit(
+            f"{label}: {display_val} {range_txt}  {result_text} "
+            f"{result_icon}", not status
+        )
+        return {"value": measured, "observation": display_val, "result": result_text}
+    except (TypeError, ValueError, OverflowError) as exc:
+        _report_dmm_read_error(screen, label, exc, voltage=True)
+        return {"value": 0, "observation": "READ ERROR", "result": "FAIL"}
+
 def execute_dmm_operation(screen, operation):
     """
     Universal wrapper for any DMM hardware operation.
 
     `operation` is a zero-arg callable that talks to the module-global
     `_dmm` handle and returns a raw value (e.g. a query response string).
-    On a genuine transport failure, this function pauses, prompts the
-    operator via the existing popup queue, performs a fresh reconnect, and
-    retries the SAME operation exactly once. Non-transport errors (bad
+    On a genuine transport failure, this function pauses for the existing
+    Retry/Abort popup and, on Retry, repeats the SAME operation using the
+    current registered DMM session. Non-transport errors (bad
     SCPI, malformed response, parsing problems) are re-raised untouched so
     callers keep their own measurement-validation behavior.
     """
     global _dmm
 
-    if _dmm is None:
-        if not _recover_dmm(screen, context="DMM not connected"):
-            raise DMMOperationAborted()
-
+    previous_screen = getattr(_operation_context, "screen", None)
+    previous_name = getattr(_operation_context, "name", None)
+    _operation_context.screen = screen
+    _operation_context.name = getattr(operation, "__name__", "DMM operation")
+    _operation_context.transaction_session = None
+    _operation_context.diagnostic_started = False
     try:
-        return operation()
-    except DMMOperationAborted:
-        raise
-    except Exception as exc:
-        if not _is_transport_error(exc):
-            raise
-        _close_dmm_handle()
-        if not _recover_dmm(screen, context="measurement"):
-            raise DMMOperationAborted()
-        print("[DMM] Retrying measurement...")
-        return operation()
+        while True:
+            if screen.abort_event.is_set():
+                raise DMMOperationAborted()
+            try:
+                if not getattr(_operation_context, "diagnostic_started", False):
+                    _dmm_diagnostic(screen, "before measurement")
+                    _operation_context.diagnostic_started = True
+                return operation()
+            except DMMOperationAborted:
+                raise
+            except Exception as exc:
+                if not _is_transport_error(exc):
+                    raise
+                _dmm_diagnostic(screen, "measurement transport failure", exc)
+                if not _recover_dmm(screen, context="measurement"):
+                    raise DMMOperationAborted()
+                print("[DMM] Retrying interrupted measurement...")
+    finally:
+        _operation_context.screen = previous_screen
+        _operation_context.name = previous_name
+        _operation_context.diagnostic_started = False
 
 def force_reset_dmm_state():
+    """Report lock state without replacing or force-releasing live locks.
+
+    Retained as a compatibility helper for older callers. Replacing a lock
+    while its owner is still unwinding would permit concurrent VISA I/O.
     """
-    Call this after a worker QThread is forcibly killed via terminate()
-    while it may have been holding _dmm_lock / _dmm_reconnect_lock /
-    _selftest_dmm_reconnect_lock. terminate() kills the OS thread without
-    running Python's finally/with cleanup, so a lock held at that instant
-    stays acquired forever and deadlocks every future DMM read. Since a
-    Lock that was never released can't be safely reused, swap in fresh
-    Lock objects instead and re-arm the ready events.
-    """
-    global _dmm_lock, _dmm_reconnect_lock, _selftest_dmm_reconnect_lock
-    _dmm_lock = Lock()
-    _dmm_reconnect_lock = Lock()
-    _selftest_dmm_reconnect_lock = Lock()
-    _dmm_ready_event.set()
-    _selftest_dmm_ready_event.set()
-    print("[DMM] Lock state force-reset after worker termination.")
+    locks_free = not any(lock.locked() for lock in (
+        _dmm_lock, _dmm_reconnect_lock,
+    ))
+    if locks_free:
+        _dmm_ready_event.set()
+    print(f"[DMM] Lock state checked; locks_free={locks_free}; no lock reset performed.")
+    return locks_free
     
 def release_dmm():
     """
@@ -559,15 +952,65 @@ def release_dmm():
 
 def ensure_dmm_connected(screen):
     global _dmm
-    claimed = _get_claimed_visa_resources(screen)
-    ok, msg, inst = discover_dmm(
-    exclude_resources=claimed,
-    log_fn=lambda m: print(m),
-)
+    # Reuse a session that answers and still identifies as the expected DMM.
+    # Discovery is reserved for a missing or demonstrably stale handle.
+    with _dmm_lock:
+        if _run_all_session_provider is not None:
+            try:
+                shared_session = _run_all_session_provider()
+                if shared_session.connected:
+                    _dmm = shared_session.handle
+            except Exception:
+                pass
+        current = _dmm
+        try:
+            identity = current.query("*IDN?").strip() if current is not None else ""
+            current_valid = bool(current is not None and _matches_expected_dmm(identity, None))
+        except Exception as exc:
+            current_valid = False
+            print(f"[DMM] Existing connection validation failed: {type(exc).__name__}: {exc}")
+    if current_valid:
+        print(f"[DMM] Existing connection validated: {identity}")
+        if _run_all_session_provider is not None and _run_all_session_publisher is not None:
+            with _dmm_lock:
+                session = _run_all_session_provider()
+                if not session.connected or session.handle is not current:
+                    published = _run_all_session_publisher(
+                        current, expected_generation=session.generation,
+                        resource_manager=session.resource_manager or _rm,
+                        identity=identity,
+                    )
+                    if published is None:
+                        return False
+        return True
+    if current is not None:
+        _close_dmm_handle(expected_handle=current)
+
+    session = (_run_all_session_provider()
+               if _run_all_session_provider is not None else None)
+    manager = session.resource_manager if session is not None else _rm
+    ok, msg, inst, manager = _discover_current_dmm(
+        screen, manager,
+        expected_identity=session.identity if session is not None else None,
+    )
     if ok:
+        identity = inst.query("*IDN?").strip()
         with _dmm_lock:
+            if _run_all_session_provider is not None and _run_all_session_publisher is not None:
+                session = _run_all_session_provider()
+                published = _run_all_session_publisher(
+                    inst, expected_generation=session.generation,
+                    resource_manager=manager, identity=identity,
+                )
+                if published is None:
+                    try:
+                        inst.close()
+                    except Exception:
+                        pass
+                    return False
             _dmm = inst
-        print(f"[DMM] Connected: {msg}")
+            _rm = manager
+        safe_print(f"[DMM] Connected: {msg}")
         return True
 
     _dmm = None
@@ -605,7 +1048,10 @@ def _to_ohms(value):
         multiplier = 1e3
         s = s.replace("K", "")
 
-    return float(s) * multiplier
+    ohms = float(s) * multiplier
+    if not math.isfinite(ohms):
+        raise ValueError(f"non-finite resistance limit: {value!r}")
+    return ohms
 
 
 # ===============================
@@ -628,24 +1074,60 @@ def _format_resistance(value_ohm):
 # ===============================
 # LOW-LEVEL HARDWARE I/O (goes through execute_dmm_operation)
 # ===============================
-def _raw_resistance_query():
-    with _dmm_lock:
-        dmm = _dmm
+def _raw_resistance_query(settle_time=0.25, clear_status=False):
+    screen = getattr(_operation_context, "screen", None)
+    with _dmm_io_guard():
+        dmm = _current_dmm_locked()
         if dmm is None:
-            raise ConnectionError("No DMM handle")
-        dmm.write(":FUNCtion:RESistance")
-        time.sleep(0.25)
-        return dmm.query(":MEASure:RESistance?").strip()
+            raise RuntimeError("DMM not connected: no authorized handle")
+        if clear_status:
+            try:
+                dmm.write("*CLS")
+            except Exception as exc:
+                if screen is not None:
+                    _dmm_diagnostic(screen, "write *CLS before resistance measurement", exc)
+                raise
+        try:
+            dmm.write(":FUNCtion:RESistance")
+        except Exception as exc:
+            if screen is not None:
+                _dmm_diagnostic(screen, "write :FUNCtion:RESistance", exc)
+            raise
+        time.sleep(settle_time)
+        try:
+            return dmm.query(":MEASure:RESistance?").strip()
+        except Exception as exc:
+            if screen is not None:
+                _dmm_diagnostic(screen, "query :MEASure:RESistance?", exc)
+            raise
 
 
-def _raw_voltage_query():
-    with _dmm_lock:
-        dmm = _dmm
+def _raw_voltage_query(settle_time=0.25, clear_status=False):
+    screen = getattr(_operation_context, "screen", None)
+    with _dmm_io_guard():
+        dmm = _current_dmm_locked()
         if dmm is None:
-            raise ConnectionError("No DMM handle")
-        dmm.write(":FUNCtion:VOLTage:DC")
-        time.sleep(0.25)
-        return dmm.query(":MEASure:VOLTage:DC?").strip()
+            raise RuntimeError("DMM not connected: no authorized handle")
+        if clear_status:
+            try:
+                dmm.write("*CLS")
+            except Exception as exc:
+                if screen is not None:
+                    _dmm_diagnostic(screen, "write *CLS before voltage measurement", exc)
+                raise
+        try:
+            dmm.write(":FUNCtion:VOLTage:DC")
+        except Exception as exc:
+            if screen is not None:
+                _dmm_diagnostic(screen, "write :FUNCtion:VOLTage:DC", exc)
+            raise
+        time.sleep(settle_time)
+        try:
+            return dmm.query(":MEASure:VOLTage:DC?").strip()
+        except Exception as exc:
+            if screen is not None:
+                _dmm_diagnostic(screen, "query :MEASure:VOLTage:DC?", exc)
+            raise
 
 
 # ===============================
@@ -665,14 +1147,14 @@ def read_resistance(screen, label="Resistance", min_val=None, max_val=None):
     try:
         raw = execute_dmm_operation(screen, _raw_resistance_query)
     except DMMOperationAborted:
+        _request_test_abort(screen)
         screen.log_signal.emit(f"❌ DMM unavailable — {label} not recorded", True)
-        return {
-            "value": 0,
-            "observation": "NO DMM",
-            "result": "FAIL"
-        }
+        raise
     except Exception as e:
-        screen.log_signal.emit(f"DMM read error ({label}): {str(e)}", True)
+        _report_dmm_read_error(screen, label, e)
+        if hasattr(screen, "register_test_result"):
+            screen.register_test_result("FAIL")
+        _inspection_checkpoint_after_read(screen)
         return {
             "value": 0,
             "observation": "READ ERROR",
@@ -681,7 +1163,8 @@ def read_resistance(screen, label="Resistance", min_val=None, max_val=None):
 
     try:
         measured = float(raw)
-
+        if not math.isfinite(measured):
+            raise ValueError(f"non-finite resistance measurement: {raw!r}")
         # convert limits
         min_ohm = _to_ohms(min_val)
         max_ohm = _to_ohms(max_val)
@@ -691,6 +1174,7 @@ def read_resistance(screen, label="Resistance", min_val=None, max_val=None):
         # ================= ONLY READING =================
         if min_ohm is None and max_ohm is None:
             screen.log_signal.emit(f"{label}: {display_val}", False)
+            _inspection_checkpoint_after_read(screen)
             return {
                 "value": measured,
                 "observation": display_val,
@@ -733,6 +1217,7 @@ def read_resistance(screen, label="Resistance", min_val=None, max_val=None):
                 True
             )
 
+        _inspection_checkpoint_after_read(screen)
         # return structured data
         return {
             "value": measured,
@@ -741,9 +1226,14 @@ def read_resistance(screen, label="Resistance", min_val=None, max_val=None):
         }
 
     except Exception as e:
+        if "TEST_ABORTED_BY_USER" in str(e):
+            raise
         # Parsing / formatting problem — NOT a connectivity issue, so this
         # does not touch the DMM handle or trigger reconnect.
-        screen.log_signal.emit(f"DMM read error ({label}): {str(e)}", True)
+        _report_dmm_read_error(screen, label, e)
+        if hasattr(screen, "register_test_result"):
+            screen.register_test_result("FAIL")
+        _inspection_checkpoint_after_read(screen)
         return {
             "value": 0,
             "observation": "READ ERROR",
@@ -755,26 +1245,31 @@ def read_resistance(screen, label="Resistance", min_val=None, max_val=None):
 # UNIT STRING → VOLTS
 # ===============================
 def _to_volts(value):
-    """
-    Converts:
-    5, 5V, 500mV, 0.5V → volts
-    """
+    """Convert plain volts or explicit mV/V/kV values to finite volts.
 
+    None remains the sentinel for an omitted optional limit. Unit suffixes
+    are case-insensitive; ``M`` is never treated as a mega-volts prefix.
+    """
     if value is None:
         return None
 
-    s = str(value).upper().replace("V", "").strip()
+    text = str(value).strip()
+    match = re.fullmatch(
+        r"([+-]?(?:(?:\d+(?:\.\d*)?)|(?:\.\d+))(?:[eE][+-]?\d+)?)"
+        r"\s*(mV|kV|V)?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        raise ValueError(f"invalid voltage value: {value!r}")
 
-    multiplier = 1
-
-    if "MV" in str(value).upper():
-        multiplier = 1e-3
-        s = s.replace("MV", "")
-    elif "KV" in str(value).upper():
-        multiplier = 1e3
-        s = s.replace("KV", "")
-
-    return float(s) * multiplier
+    magnitude = float(match.group(1))
+    unit = (match.group(2) or "V").lower()
+    multiplier = {"mv": 1e-3, "v": 1.0, "kv": 1e3}[unit]
+    volts = magnitude * multiplier
+    if not math.isfinite(volts):
+        raise ValueError(f"non-finite voltage value: {value!r}")
+    return volts
 
 
 # ===============================
@@ -805,14 +1300,12 @@ def read_voltage(screen, label="Voltage", min_val=None, max_val=None):
     try:
         raw = execute_dmm_operation(screen, _raw_voltage_query)
     except DMMOperationAborted:
+        _request_test_abort(screen)
         screen.log_signal.emit(f"❌ DMM unavailable — {label} not recorded", True)
-        return {
-            "value": 0,
-            "observation": "NO DMM",
-            "result": "FAIL"
-        }
+        raise
     except Exception as e:
-        screen.log_signal.emit(f"DMM read error ({label}): {str(e)}", True)
+        _report_dmm_read_error(screen, label, e)
+        _inspection_checkpoint_after_read(screen)
         return {
             "value": 0,
             "observation": "READ ERROR",
@@ -821,6 +1314,8 @@ def read_voltage(screen, label="Voltage", min_val=None, max_val=None):
 
     try:
         measured = float(raw)
+        if not math.isfinite(measured):
+            raise ValueError(f"non-finite voltage measurement: {raw!r}")
 
         # convert limits
         min_v = _to_volts(min_val)
@@ -831,6 +1326,7 @@ def read_voltage(screen, label="Voltage", min_val=None, max_val=None):
         # ===== ONLY READING =====
         if min_v is None and max_v is None:
             screen.log_signal.emit(f"{label}: {display_val}", False)
+            _inspection_checkpoint_after_read(screen)
 
             return {
                 "value": measured,
@@ -873,6 +1369,7 @@ def read_voltage(screen, label="Voltage", min_val=None, max_val=None):
                 True
             )
 
+        _inspection_checkpoint_after_read(screen)
         # return structured data
         return {
             "value": measured,
@@ -881,9 +1378,12 @@ def read_voltage(screen, label="Voltage", min_val=None, max_val=None):
         }
 
     except Exception as e:
+        if "TEST_ABORTED_BY_USER" in str(e):
+            raise
         # Parsing / formatting problem — NOT a connectivity issue, so this
         # does not touch the DMM handle or trigger reconnect.
-        screen.log_signal.emit(f"DMM read error ({label}): {str(e)}", True)
+        _report_dmm_read_error(screen, label, e)
+        _inspection_checkpoint_after_read(screen)
         return {
             "value": 0,
             "observation": "READ ERROR",

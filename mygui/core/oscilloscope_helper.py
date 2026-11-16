@@ -17,8 +17,20 @@ logger = logging.getLogger(__name__)
 _SETTLE_MS = 200   # ms to wait after display-on before measuring
  
  
-from threading import Event, Lock
-from devices.oscilloscope_connection import OscilloscopeConnection
+from threading import Event
+from functools import wraps
+from devices.oscilloscope_connection import (
+    OscilloscopeConnection, OSC_IO_LOCK, OSC_RECOVERY_LOCK,
+)
+
+
+def _serialized_scope_transaction(function):
+    """Hold the instrument lock across a complete helper transaction."""
+    @wraps(function)
+    def _wrapped(*args, **kwargs):
+        with OSC_IO_LOCK:
+            return function(*args, **kwargs)
+    return _wrapped
 
 
 # ============================================================================
@@ -63,7 +75,34 @@ _OSC_SOFT_RETRY_TOKENS = ("timeout",)
 
 def _is_osc_connection_error(exc: Exception) -> bool:
     """True only for genuine transport/communication failures."""
-    return any(token in str(exc).lower() for token in _OSC_CONNECTION_ERROR_TOKENS)
+    # VISA backends do not all use the same text for an invalid handle. In
+    # particular, several return VI_ERROR_INV_OBJECT as "Invalid or version
+    # mismatch. The RESOURCE might be closed.", which does not contain the
+    # older "invalid session" / "object reference" tokens above.
+    try:
+        from pyvisa.constants import (
+            VI_ERROR_CONN_LOST, VI_ERROR_INV_OBJECT, VI_ERROR_IO,
+            VI_ERROR_RSRC_NFOUND,
+        )
+        from pyvisa.errors import InvalidSession, VisaIOError
+        if isinstance(exc, InvalidSession):
+            return True
+        if (isinstance(exc, VisaIOError)
+                and exc.error_code in {
+                    VI_ERROR_CONN_LOST, VI_ERROR_INV_OBJECT, VI_ERROR_IO,
+                    VI_ERROR_RSRC_NFOUND,
+                }):
+            return True
+    except (ImportError, AttributeError):
+        # Keep message-based recognition available in environments that do
+        # not have PyVISA installed (for example, source-only tooling).
+        pass
+    message = str(exc).lower()
+    if any(token in message for token in (
+            "invalid or version mismatch", "resource might be closed",
+            "resource might have been closed")):
+        return True
+    return any(token in message for token in _OSC_CONNECTION_ERROR_TOKENS)
 
 
 def _is_osc_soft_retry_error(exc: Exception) -> bool:
@@ -79,7 +118,11 @@ def _get_active_non_osc_resources(screen) -> set:
     """
     excluded = set()
 
+    # SelfTestWorker keeps the PSU handle on screen.psu.psu_inst
+    # (PSUAutomation), not screen.psu_inst — check both.
     psu_inst = getattr(screen, "psu_inst", None)
+    if psu_inst is None:
+        psu_inst = getattr(getattr(screen, "psu", None), "psu_inst", None)
     if psu_inst is not None:
         try:
             excluded.add(psu_inst.resource_name)
@@ -106,7 +149,7 @@ def _get_osc_state(screen) -> dict:
     """
     state = getattr(screen, "_osc_recovery_state", None)
     if state is None:
-        state = {"lock": Lock(), "ack_event": Event()}
+        state = {"ack_event": Event()}
         screen._osc_recovery_state = state
     return state
 
@@ -165,6 +208,7 @@ def ensure_oscilloscope_connected(screen) -> bool:
     return _recover_oscilloscope_connection(screen)
 
 
+@_serialized_scope_transaction
 def _attempt_reconnect_once(screen) -> bool:
     """
     Single reconnect attempt: known resource first, then isolated discovery.
@@ -225,13 +269,20 @@ def _try_silent_reconnect(screen, attempts: int = 2, delay: float = 1.0) -> bool
 def _recover_oscilloscope_connection(screen) -> bool:
     state = _get_osc_state(screen)
 
-    # Only one reconnect cycle at a time. If another thread is already
-    # mid-recovery, wait for it instead of showing a second identical popup.
-    if not state["lock"].acquire(blocking=False):
-        state["lock"].acquire()
-        state["lock"].release()
+    # Recovery is global because Single Test and Full Test can refer to the
+    # same physical instrument. Poll with a finite bound so abort can cancel.
+    lock_deadline = time.monotonic() + 30.0
+    while not OSC_RECOVERY_LOCK.acquire(timeout=0.05):
+        if screen.abort_event.is_set() or time.monotonic() >= lock_deadline:
+            print("[OSC] Recovery coordination timed out or was aborted.")
+            return False
+    try:
         conn = getattr(screen, "osc_conn", None)
-        return conn is not None and conn.is_connected()
+        if conn is not None and conn.is_connected():
+            OSC_RECOVERY_LOCK.release()
+            return True
+    except Exception:
+        pass
 
     try:
         print("[OSC] Connection unavailable — attempting silent reconnect...")
@@ -242,73 +293,82 @@ def _recover_oscilloscope_connection(screen) -> bool:
         if _try_silent_reconnect(screen):
             return True
 
-        # ── Silent attempts exhausted — now the operator needs to check ──
-        while True:
+        # Silent attempts exhausted; bound operator-assisted recovery too.
+        for attempt in range(1, 4):
             if screen.abort_event.is_set():
                 return False
             if not _show_osc_reconnect_popup_and_wait(screen, state):
                 return False
-
-            print("[OSC] Operator confirmed — attempting reconnect...")
-
+            print(f"[OSC] Operator confirmed; reconnect attempt {attempt}/3...")
             if _attempt_reconnect_once(screen):
-                screen.log_signal.emit("✓ Oscilloscope reconnected successfully.", False)
+                screen.log_signal.emit("Oscilloscope reconnected successfully.", False)
                 return True
-
-            print("[OSC] Reconnect failed. PSU/DMM sessions were not modified.")
-            # loop back → popup shown again, no crash, no test restart
+            print(f"[OSC] Reconnect attempt {attempt}/3 failed.")
+        screen.log_signal.emit("Oscilloscope recovery failed after bounded retries.", True)
+        return False
     finally:
-        state["lock"].release()
+        OSC_RECOVERY_LOCK.release()
 
 _OSC_SOFT_RETRY_ATTEMPTS = 3
 _OSC_SOFT_RETRY_DELAY_S = 0.3
 
 
+class OscilloscopeAmbiguousWriteError(RuntimeError):
+    """The scope may have applied a write before its transport failed."""
+
+    def __init__(self, message, *, recovered=False):
+        super().__init__(message)
+        self.recovered = bool(recovered)
+
+
+def osc_write_transaction(screen, commands) -> None:
+    """Send one non-interleavable write group; recover outside the I/O lock."""
+    if screen.abort_event.is_set():
+        return
+    if not ensure_oscilloscope_connected(screen):
+        return
+
+    conn = screen.osc_conn
+    try:
+        with OSC_IO_LOCK:
+            if screen.osc_conn is not conn or conn.instrument is None:
+                raise RuntimeError("Oscilloscope session changed before write")
+            for command in commands:
+                conn.instrument.write(command)
+    except Exception as exc:
+        if not _is_osc_connection_error(exc):
+            logger.exception(f"[OSC] Non-connection error writing command group {commands!r}")
+            raise
+
+        screen._last_osc_transport_error = f"{type(exc).__name__}: {exc}"
+
+        print(f"[OSC] Write group outcome is ambiguous for {commands!r}: {exc}")
+        with OSC_IO_LOCK:
+            stale_instrument = conn.instrument
+            conn.instrument = None
+            if stale_instrument is not None:
+                try:
+                    stale_instrument.close()
+                except Exception:
+                    pass
+
+        recovered = _recover_oscilloscope_connection(screen)
+        reason = "recovery failed" if not recovered else "session recovered; group was not replayed"
+        raise OscilloscopeAmbiguousWriteError(
+            f"Oscilloscope write group outcome unknown ({reason}): {commands!r}",
+            recovered=recovered,
+        ) from exc
+
+
 def osc_write_with_recovery(screen, command: str) -> None:
-    """
-    Single choke point for every Oscilloscope *write*. Any future
-    Oscilloscope feature should call this instead of touching
-    screen.osc_conn.instrument directly.
-    """
-    soft_attempts = 0
-    while True:
-        if screen.abort_event.is_set():
-            return
-        if not ensure_oscilloscope_connected(screen):
-            return  # operator aborted while the scope was unavailable
-
-        conn = screen.osc_conn
-        try:
-            conn.instrument.write(command)
-            return
-        except Exception as exc:
-            if not _is_osc_connection_error(exc):
-                logger.exception(f"[OSC] Non-connection error writing '{command}'")
-                raise
-
-            # ── A slow/timeout response gets a few quick local retries
-            # before we ever mark the session stale — most of these are
-            # the scope being briefly busy, not an actual disconnect.
-            if _is_osc_soft_retry_error(exc) and soft_attempts < _OSC_SOFT_RETRY_ATTEMPTS:
-                soft_attempts += 1
-                print(f"[OSC] Slow response writing '{command}' (attempt {soft_attempts}/{_OSC_SOFT_RETRY_ATTEMPTS}) — retrying locally: {exc}")
-                time.sleep(_OSC_SOFT_RETRY_DELAY_S)
-                continue
-
-            print(f"[OSC] Communication lost while sending '{command}': {exc}")
-            try:
-                conn.instrument = None  # mark the session stale
-            except Exception:
-                pass
-            print(f"[OSC] Retrying Oscilloscope operation: {command}")
-            soft_attempts = 0
-            # loop → ensure_oscilloscope_connected() detects the stale
-            # session and runs the full popup/reconnect cycle again
+    """Write one command without replaying an ambiguous transport failure."""
+    osc_write_transaction(screen, (command,))
 
 
 def osc_query_with_recovery(screen, command: str) -> str:
     """Single choke point for every Oscilloscope *query*."""
     soft_attempts = 0
+    reconnect_attempts = 0
     while True:
         if screen.abort_event.is_set():
             return ""
@@ -317,11 +377,16 @@ def osc_query_with_recovery(screen, command: str) -> str:
 
         conn = screen.osc_conn
         try:
-            return conn.instrument.query(command).strip()
+            with OSC_IO_LOCK:
+                if screen.osc_conn is not conn or conn.instrument is None:
+                    continue
+                return conn.instrument.query(command).strip()
         except Exception as exc:
             if not _is_osc_connection_error(exc):
                 logger.exception(f"[OSC] Non-connection error querying '{command}'")
                 raise
+
+            screen._last_osc_transport_error = f"{type(exc).__name__}: {exc}"
 
             # ── Same soft-retry window as the write path above ──
             if _is_osc_soft_retry_error(exc) and soft_attempts < _OSC_SOFT_RETRY_ATTEMPTS:
@@ -331,8 +396,15 @@ def osc_query_with_recovery(screen, command: str) -> str:
                 continue
 
             print(f"[OSC] Communication lost while sending '{command}': {exc}")
+            reconnect_attempts += 1
+            if reconnect_attempts > 1:
+                screen.log_signal.emit(
+                    f"Oscilloscope query failed after recovery: {command}", True
+                )
+                return ""
             try:
-                conn.instrument = None  # mark the session stale
+                with OSC_IO_LOCK:
+                    conn.instrument = None  # mark the session stale
             except Exception:
                 pass
             print(f"[OSC] Retrying Oscilloscope operation: {command}")
@@ -366,10 +438,10 @@ def setup_channels_math_and_measure(screen) -> Optional[float]:
         # Operator aborted the test while the Oscilloscope was unavailable.
         return None
 
-    def w(cmd: str) -> None:
-        """Write a SCPI command — transparently recovers from disconnects."""
-        logger.debug(f"[OSC] write: {cmd}")
-        osc_write_with_recovery(screen, cmd)
+    def w_many(commands) -> None:
+        for command in commands:
+            logger.debug(f"[OSC] write: {command}")
+        osc_write_transaction(screen, commands)
  
     def q(cmd: str) -> str:
         """Query a SCPI command — transparently recovers from disconnects."""
@@ -377,68 +449,136 @@ def setup_channels_math_and_measure(screen) -> Optional[float]:
         logger.debug(f"[OSC] query: {cmd}  →  {resp}")
         return resp
  
+    meas_cfg = [
+        (1, "CH1", "FREQUENCY"),
+        (2, "CH1", "RMS"),
+        (3, "CH2", "FREQUENCY"),
+        (4, "CH2", "RMS"),
+        (5, "MATH", "FREQUENCY"),
+        (6, "MATH", "RMS"),
+    ]
+
+    def _tail_token(response):
+        return str(response).strip().split()[-1].strip('"\'') if response else ""
+
+    def _verify_configuration():
+        """Read back the TBS1000C setup before treating its state as usable."""
+        expected = (
+            ("SELect:CH1?", ("1", "ON")),
+            ("SELect:CH2?", ("1", "ON")),
+            ("SELect:MATH?", ("1", "ON")),
+        )
+        for command, accepted in expected:
+            response = q(command)
+            if _tail_token(response).upper() not in accepted:
+                return False, f"{command} readback was {response!r}"
+
+        math_definition = q("MATH:DEFINE?")
+        definition = math_definition.strip().strip('"\'')
+        if definition.upper().startswith("MATH:DEFINE"):
+            definition = definition.split(None, 1)[-1].strip('"\'')
+        if definition.replace(" ", "").upper() != "CH1-CH2":
+            return False, f"MATH:DEFINE? readback was {math_definition!r}"
+
+        math_label = q("MATH:LABel?")
+        label = _tail_token(math_label).upper()
+        if label != "RES":
+            return False, f"MATH:LABEL? readback was {math_label!r}"
+
+        for slot, source, measurement_type in meas_cfg:
+            checks = (
+                (f"MEASUrement:MEAS{slot}:SOUrce1?", source),
+                (f"MEASUrement:MEAS{slot}:TYPe?", measurement_type),
+            )
+            for command, wanted in checks:
+                response = q(command)
+                if _tail_token(response).upper() != wanted:
+                    return False, f"{command} readback was {response!r}"
+            command = f"MEASUrement:MEAS{slot}:STATE?"
+            response = q(command)
+            if _tail_token(response).upper() not in ("1", "ON"):
+                return False, f"{command} readback was {response!r}"
+        return True, ""
+
     try:
         # ------------------------------------------------------------------
         # Step 1 — Enable CH1 and CH2 display
         # ------------------------------------------------------------------
-        print("OSC: Enabling CH1 and CH2")
-        w("SELect:CH1 ON")
-        w("SELect:CH2 ON")
-        time.sleep(_SETTLE_MS / 1000)
- 
-        # ------------------------------------------------------------------
-        # Step 2 — Configure MATH: CH1−CH2, label "RES", display ON
-        # ------------------------------------------------------------------
-        print("OSC: Configuring MATH = CH1−CH2, label \"RES\" …")
-        w('MATH:DEFINE "CH1-CH2"')   # operator is baked into the expression
-        w('MATH:LABel "RES"')
-        w("SELect:MATH ON")
-        time.sleep(_SETTLE_MS / 1000)
- 
-        # ------------------------------------------------------------------
-        # Step 3 — Configure six on-screen measurements
-        # ------------------------------------------------------------------
-        print("OSC: Configuring measurements (MEAS1–MEAS6) …")
+        # Every setup command here is an idempotent state assignment. If a
+        # VISA write had an ambiguous outcome but the bounded reconnect
+        # succeeded, replay the complete setup once, then verify readbacks.
+        config_attempt = 0
+        while True:
+            config_attempt += 1
+            try:
+                print("OSC: Enabling CH1 and CH2")
+                w_many(("SELect:CH1 ON", "SELect:CH2 ON"))
+                time.sleep(_SETTLE_MS / 1000)
 
-        meas_cfg = [
-            # (slot, source,  type)
-            (1, "CH1",  "FREQuency"),
-            (2, "CH1",  "RMS"),
-            (3, "CH2",  "FREQuency"),
-            (4, "CH2",  "RMS"),
-            (5, "MATH", "FREQuency"),
-            (6, "MATH", "RMS"),
-        ]
+                print("OSC: Configuring MATH = CH1−CH2, label \"RES\" …")
+                w_many((
+                    'MATH:DEFINE "CH1-CH2"',
+                    'MATH:LABel "RES"',
+                    "SELect:MATH ON",
+                ))
+                time.sleep(_SETTLE_MS / 1000)
+
+                print("OSC: Configuring measurements (MEAS1–MEAS6) …")
+                meas_commands = []
+                for slot, source, mtype in meas_cfg:
+                    meas_commands.extend((
+                        f"MEASUrement:MEAS{slot}:SOUrce1 {source}",
+                        f"MEASUrement:MEAS{slot}:TYPe {mtype}",
+                        f"MEASUrement:MEAS{slot}:STATE ON",
+                    ))
+                    logger.info(f"[OSC] MEAS{slot}: {source} {mtype} measurement enabled")
+                w_many(meas_commands)
+                verified, verify_reason = _verify_configuration()
+                if verified:
+                    print("[OSC CONFIG] Required setup readbacks verified")
+                    break
+                if config_attempt >= 2:
+                    raise RuntimeError(
+                        f"Oscilloscope configuration readback failed: {verify_reason}"
+                    )
+                print(
+                    f"[OSC CONFIG] Readback mismatch; retrying idempotent setup: "
+                    f"{verify_reason}"
+                )
+            except OscilloscopeAmbiguousWriteError as exc:
+                if not exc.recovered or config_attempt >= 2:
+                    raise
+                print(
+                    "[OSC CONFIG] Transport recovered after an ambiguous write; "
+                    "replaying idempotent setup once"
+                )
  
-        for slot, source, mtype in meas_cfg:
-            w(f"MEASUrement:MEAS{slot}:SOUrce1 {source}")
-            w(f"MEASUrement:MEAS{slot}:TYPe {mtype}")
-            w(f"MEASUrement:MEAS{slot}:STATE ON")
-            logger.info(f"[OSC] MEAS{slot}: {source} {mtype} → ON")
- 
-        # Allow the scope one acquisition cycle to populate measurement values
+        # Tektronix documents that periodic measurement values update about
+        # every 1/3 second. Keep retries bounded and abort-aware.
         time.sleep(0.5)
  
         # ------------------------------------------------------------------
         # Step 4 — Read RMS from MEAS6 (MATH/RES channel)
         # ------------------------------------------------------------------
         print("OSC: Reading RMS from MATH (RES) channel …")
-        raw = q("MEASUrement:MEAS6:VALue?")
- 
-        try:
-            rms_value = float(raw)
-        except ValueError:
-            print(
-                f"⚠ OSC: Could not parse MEAS6 value: {raw!r}"
-            )
-            return None
- 
-        # 9.9E+37 is the scope's sentinel for "measurement not available"
-        if rms_value > 9.0e37:
-            print(
-                "⚠ OSC: MEAS6 RMS returned overflow sentinel — "
-                "check signal / trigger"
-            )
+        rms_value = None
+        last_raw = None
+        for attempt in range(3):
+            if screen.abort_event.is_set():
+                return None
+            last_raw = q("MEASUrement:MEAS6:VALue?")
+            try:
+                candidate = float(last_raw)
+            except (TypeError, ValueError):
+                candidate = None
+            if candidate is not None and candidate <= 9.0e37:
+                rms_value = candidate
+                break
+            if attempt < 2:
+                # One documented update interval, not an open-ended wait.
+                time.sleep(1.0 / 3.0)
+        if rms_value is None:
+            print(f"⚠ OSC: MEAS6 RMS unavailable after bounded reads: {last_raw!r}")
             return None
  
         print(
@@ -449,6 +589,10 @@ def setup_channels_math_and_measure(screen) -> Optional[float]:
     except Exception as exc:
         if screen.abort_event.is_set():
             return None
+        if isinstance(exc, OscilloscopeAmbiguousWriteError):
+            screen.log_signal.emit(
+                "Oscilloscope configuration outcome was ambiguous; measurement skipped.", True
+            )
         print(f"⚠ OSC: setup_channels_math_and_measure error: {exc}")
         logger.exception("[OSC] setup_channels_math_and_measure failed")
         return None
@@ -496,7 +640,8 @@ def autoset_oscilloscope(screen):
     except Exception as exc:
         if screen.abort_event.is_set():
             return
-        screen.log_signal.emit(f"⚠ Oscilloscope autoset error: {exc}", True)
+        print(f"[OSC] Autoset failed: {type(exc).__name__}: {exc}")
+        screen.log_signal.emit("Oscilloscope autoset failed. See terminal diagnostics.", True)
         logger.exception("[OSC] autoset_oscilloscope failed")
         
 def set_ch1_ch2_scale_10v(screen) -> bool:
@@ -511,6 +656,12 @@ def set_ch1_ch2_scale_10v(screen) -> bool:
         bool — True if the commands were sent successfully, False if the
         operator aborted while the Oscilloscope was unavailable.
     """
+    # "All Devices" self-test: apply the 10 V/div setup only once, on the
+    # first device that reaches it. Single-device runs and other screens
+    # have no all_devices=True, so they behave exactly as before.
+    if getattr(screen, "all_devices", False) and getattr(screen, "_scale_10v_done", False):
+        return True
+
     if not ensure_oscilloscope_connected(screen):
         # Operator aborted the test while the Oscilloscope was unavailable.
         return False
@@ -532,6 +683,7 @@ def set_ch1_ch2_scale_10v(screen) -> bool:
         time.sleep(_SETTLE_MS / 1000)
 
         print("OSC: CH1 and CH2 scale set to 10.00 V/div")
+        screen._scale_10v_done = True
         return True
 
     except Exception as exc:

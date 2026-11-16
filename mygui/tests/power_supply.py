@@ -52,7 +52,7 @@ def run_norm(screen):
     screen.check_abort()
     
     #power supply current meter should read between 1.3A to 2.0A
-    data=check_current_ch1(screen.psu_inst)
+    data=check_current_ch1(screen.psu_inst, transaction=screen._psu_transaction)
     if data:
         write_excel_dynamic("F13",data["value"])
         write_excel("K13",data["result"])
@@ -125,7 +125,7 @@ def run_stby(screen):
     QApplication.processEvents()
     time.sleep(0.5)
     if STM32RelayController.send_with_retry(STM32RelayController.set_s24_off):
-        screen.log_signal.emit("S24 successfully switched to Down Position", False)
+        print("S24 successfully switched to Down Position")
     else:
         screen.log_signal.emit("ERROR: Failed to switch S24 to Down Position", True)
     time.sleep(0.6)    
@@ -160,7 +160,7 @@ def run_stby(screen):
     screen.check_abort()
 
     #power supply current meter should read between 1.3A to 2.0A
-    data=check_current_ch1(screen.psu_inst)
+    data=check_current_ch1(screen.psu_inst, transaction=screen._psu_transaction)
     if data:
         write_excel_dynamic("F17",data["value"])
         write_excel("K17",data["result"])

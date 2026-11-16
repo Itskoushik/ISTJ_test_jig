@@ -43,12 +43,16 @@ class CalibrationReportError(Exception):
 # Row 1 is assumed to be headers; devices occupy rows 2-6, column B = Last,
 # column C = Due. Change freely — nothing else needs to change when you do.
 DEVICE_CELL_MAP = {
-    "PSU (Power Supply)":       ("H6", "I6"),
-    "Audio Analyzer":           ("H8", "I8"),
-    "ISTJ":                     ("H14", "I14"),
-    "DMM (Digital Multimeter)": ("H10", "I10"),
-    "Oscilloscope":             ("H12", "I12"),
+    "PSU (POWER SUPPLY)":       ("H6", "I6"),
+    "AUDIO ANALYSER":           ("H8", "I8"),
+    "ISTJ CONTROLLER":          ("H14", "I14"),
+    "DMM (DIGITAL MULTIMETER)": ("H10", "I10"),
+    "OSCILLOSCOPE":             ("H12", "I12"),
 }
+
+# Devices with no calibration: the report writes NA_TEXT in their Last/Due cells.
+NA_DEVICES = {"ISTJ CONTROLLER"}
+NA_TEXT = "NA"
 
 REPORT_BASENAME = "calibration_summary_CB"
 
@@ -69,7 +73,7 @@ def _fingerprint(calibration_data: dict) -> dict:
             "due": _fmt(data["due"]),
         }
         for device, data in sorted(calibration_data.items())
-        if device in DEVICE_CELL_MAP
+        if device in DEVICE_CELL_MAP and device not in NA_DEVICES
     }
 
 
@@ -145,10 +149,14 @@ def populate_calibration_report(calibration_data: dict) -> str:
     create_calibration_report(filename=filename)  # sets the new file as active
 
     for device_name, cells in DEVICE_CELL_MAP.items():
+        last_cell, due_cell = cells
+        if device_name in NA_DEVICES:
+            write_excel_calibration(last_cell, NA_TEXT)
+            write_excel_calibration(due_cell, NA_TEXT)
+            continue
         data = calibration_data.get(device_name)
         if not data:
             continue
-        last_cell, due_cell = cells
         write_excel_calibration(last_cell, _fmt(data["last"]))
         write_excel_calibration(due_cell, _fmt(data["due"]))
 

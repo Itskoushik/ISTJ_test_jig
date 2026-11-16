@@ -22,12 +22,7 @@ def _audio_shutdown_tail(screen):
 
 
 def _run_audio_sequence(screen):
-    screen.operator_signal.emit(
-        "⚠ Operator Action Required",
-        "• Please ensure that the ISTJ Self test board is properly connected.",
-        str(RESOURCES_DIR / "self_test.jpeg")   # empty string "" if no image
-    )
-    screen._operator_event.wait()   # blocks screen thread until operator clicks OK
+    screen.confirm_board_connected()
     screen.check_abort()
     screen.abortable_sleep(0.5)
     screen.log_signal.emit("Configuring APX analyzer for Self test...", False)
@@ -52,12 +47,12 @@ def _run_audio_sequence(screen):
     else:
         screen.log_signal.emit("ERROR: Failed to set S12 to UP position", True)
     write_self_test_excel("F9", "CONNECTED" if s12_ok else "FAIL")
-    write_self_test_excel("G9", "750.00 µVrms")          # value set (uVrms)
+    write_self_test_excel("G9", "100.00 µVrms")          # value set (uVrms)
     screen.check_abort()
     screen.abortable_sleep(0.5)
-    generator_control(screen, level="750.00 uVrms", frequency=1000, gen_scale=1.0)
+    generator_control(screen, level="100.00 uVrms", frequency=1000, gen_scale=1.0)
     screen.check_abort()
-    data = read_apx_meter(screen, min_v=745, max_v=755, max_thd=10.0, unit="uvrms")
+    data = read_apx_meter(screen, min_v=95, max_v=105, max_thd=10.0, unit="uvrms")
     if data:
         write_self_test_excel("H9", data["observation"])
         write_self_test_excel("I9", data["result"])
@@ -80,8 +75,23 @@ def _run_audio_sequence(screen):
         write_self_test_excel("H13", data["observation"])
         write_self_test_excel("I13", data["result"])
 
+    
+
     generator_control(screen, state="OFF")
     screen.abortable_sleep(0.5)
+
+    screen.log_signal.emit("Disconnecting J23 and S12 relays...", False)
+    j23_off_ok = STM32RelayController.send_with_retry_self_test(STM32RelayController.set_j23_off)
+    s12_off_ok = STM32RelayController.send_with_retry_self_test(STM32RelayController.set_s12_off)
+    if j23_off_ok and s12_off_ok:
+        screen.log_signal.emit("J23 and S12 successfully turned OFF", False)
+    else:
+        if not j23_off_ok:
+            screen.log_signal.emit("ERROR: Failed to turn J23 OFF", True)
+        if not s12_off_ok:
+            screen.log_signal.emit("ERROR: Failed to turn S12 OFF", True)
+    screen.check_abort()
+
     screen.log_signal.emit("==========SUCCESSFULLY COMPLETED AUDIO ANALYSER SELF TEST==========", False)
 
 

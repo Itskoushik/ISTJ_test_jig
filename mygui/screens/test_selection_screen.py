@@ -1,12 +1,21 @@
 from PyQt5.QtWidgets import *
-from PyQt5.QtCore import pyqtSignal, Qt
+from PyQt5.QtCore import pyqtSignal, Qt, QThread
 from PyQt5.QtGui import *
 from PyQt5.QtCore import QSize , QTimer
 from core.screen_utils import sp, responsive_size, responsive_geometry
 from screens.lru_selection import Singletestselection
 from core.paths import RESOURCES_DIR, PDF_TEST_REPORTS_DIR
 from screens.test_reports_screen import EmptyStateDialog
+from core.navigation import is_live_widget, navigate_screen
 import time
+from datetime import datetime
+
+
+def _disconnect_log(message):
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    print(f"[DISCONNECT] {stamp} {message}")
+
+
 class DisconnectPopup(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -109,6 +118,7 @@ class DisconnectPopup(QDialog):
         layout.addWidget(info_box)
 
         self.status = QLabel("")
+        self.status.setWordWrap(True)
         self.status.setFont(QFont("Arial", sp(10), QFont.Bold))
         self.status.setStyleSheet("color: #1a5da8; border: none;")
         layout.addWidget(self.status)
@@ -158,30 +168,73 @@ class DisconnectPopup(QDialog):
 
         layout.addLayout(btn_row)
 
-        self.no_btn.clicked.connect(lambda: self.done(QDialog.Rejected))
-        self.yes_btn.clicked.connect(lambda: self.done(QDialog.Accepted))
+        self.state = "CONFIRMATION"
+        self.no_btn.clicked.connect(self.reject)
 
     def set_working(self):
+        self.state = "DISCONNECTING"
         self.status.setText("Disconnecting... please wait")
         self.yes_btn.setEnabled(False)
         self.no_btn.setEnabled(False)
 
     def set_success(self):
+        self.state = "SUCCESS"
         self.status.setStyleSheet("color: #1b5e20; font-weight: bold;")
         self.status.setText("✓ Disconnected Successfully")
         self.yes_btn.hide()
-        self.no_btn.setText("OK")
-        self.no_btn.setEnabled(True)
+        self.no_btn.hide()
 
-    def set_failed(self):
+    def set_already_disconnected(self):
+        self.state = "SUCCESS"
+        self.status.setStyleSheet("color: #1b5e20; font-weight: bold;")
+        self.status.setText("No active PSU session was available to shut down.")
+        self.yes_btn.hide()
+        self.no_btn.hide()
+
+    def set_failed(self, details=""):
+        self.state = "FAILED"
         self.status.setStyleSheet("color: #d32f2f; font-weight: bold;")
         self.status.setText("✗ Disconnect Failed")
+        if details:
+            self.status.setText(f"Disconnect Failed: {details}")
         self.yes_btn.setEnabled(True)
         self.no_btn.setEnabled(True)
         self.yes_btn.setText("Retry")
 
+    def reject(self):
+        if getattr(self, "state", None) == "DISCONNECTING":
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if getattr(self, "state", None) == "DISCONNECTING":
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+
+class DisconnectWorker(QThread):
+    completed = pyqtSignal(bool, str)
+
+    def __init__(self, screen):
+        super().__init__(screen)
+        self.screen = screen
+
+    def run(self):
+        try:
+            success = self.screen.perform_disconnect_handshake()
+            details = getattr(self.screen, "_disconnect_diagnostic", "")
+        except Exception as exc:
+            success, details = False, f"Unexpected shutdown error: {exc}"
+            print(f"[DISCONNECT] Worker exception: {exc}")
+        self.completed.emit(bool(success), details)
+
 
 class TestSelectionScreen(QMainWindow):
+    # Pytest sees this imported Qt window in test modules and otherwise tries
+    # to collect it as a test class because its name starts with ``Test``.
+    __test__ = False
+
     full_test_requested = pyqtSignal()
     unit_test_requested = pyqtSignal()
     equipment_self_test_requested = pyqtSignal()
@@ -192,6 +245,14 @@ class TestSelectionScreen(QMainWindow):
 
     def __init__(self):
         super().__init__()
+        self.connection_worker = None
+        self.device_monitor = None
+        self._hardware_coordination_locked = False
+        self._disconnect_popup = None
+        self._disconnect_worker = None
+        self._disconnect_navigation_pending = False
+        self._disconnect_diagnostic = ""
+        self.station_window = None
         self.setUpdatesEnabled(False)   # ✅ Suppress repaints during construction
         self.setWindowTitle("HAL - Test Selection")
         self.setWindowIcon(QIcon(str(RESOURCES_DIR / "istj.png")))
@@ -236,6 +297,7 @@ class TestSelectionScreen(QMainWindow):
 
         # Disconnect Button Right
         disconnect_btn = QPushButton()
+        self.disconnect_btn = disconnect_btn
         disconnect_btn.setMinimumHeight(sp(44))
         disconnect_btn.setMinimumWidth(sp(160))
         disconnect_btn.setMaximumWidth(sp(160))
@@ -302,6 +364,7 @@ class TestSelectionScreen(QMainWindow):
         # ROW 0, COL 0: RUN FULL TEST BUTTON (PRIMARY)
         # =========================
         full_test_btn = QPushButton()
+        self.full_test_btn = full_test_btn
         full_test_btn.setMinimumSize(sp(280), sp(200))
         full_test_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         full_test_btn.setStyleSheet("""
@@ -351,6 +414,7 @@ class TestSelectionScreen(QMainWindow):
         # ROW 0, COL 1: RUN SINGLE TEST BUTTON (SECONDARY)
         # =========================
         unit_test_btn = QPushButton()
+        self.unit_test_btn = unit_test_btn
         unit_test_btn.setMinimumSize(sp(280), sp(200))
         unit_test_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         unit_test_btn.setStyleSheet("""
@@ -395,13 +459,14 @@ class TestSelectionScreen(QMainWindow):
         unit_layout.addWidget(unit_text, 0, Qt.AlignCenter)
         unit_layout.addStretch()
 
-        unit_test_btn.clicked.connect(self.open_station_selection)
+        unit_test_btn.clicked.connect(lambda: self.unit_test_requested.emit())
         grid_layout.addWidget(unit_test_btn, 0, 1)
 
         # =========================
         # ROW 1, COL 0: CALIBRATIONS BUTTON (SECONDARY)
         # =========================
         calibrations_btn = QPushButton()
+        self.equipment_self_test_btn = calibrations_btn
         calibrations_btn.setMinimumSize(sp(280), sp(200))
         calibrations_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         calibrations_btn.setStyleSheet("""
@@ -454,6 +519,7 @@ class TestSelectionScreen(QMainWindow):
         # ROW 1, COL 1: TEST REPORTS BUTTON (SECONDARY)
         # =========================
         reports_btn = QPushButton()
+        self.reports_btn = reports_btn
         reports_btn.setMinimumSize(sp(280), sp(200))
         reports_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         reports_btn.setStyleSheet("""
@@ -513,12 +579,34 @@ class TestSelectionScreen(QMainWindow):
         self.setUpdatesEnabled(True)
 
     def on_calibrations_clicked(self):
+        if self._hardware_coordination_locked:
+            return
         self.equipment_self_test_requested.emit()
+
+    def set_hardware_coordination_locked(self, locked: bool):
+        """Keep hardware entry points disabled until equipment leave cleanup finishes."""
+        self._hardware_coordination_locked = bool(locked)
+        enabled = not self._hardware_coordination_locked
+        for name in (
+            "disconnect_btn", "full_test_btn", "unit_test_btn",
+            "equipment_self_test_btn",
+        ):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.setEnabled(enabled)
     def open_station_selection(self):
-        self.station_window = Singletestselection(self)
+        if self._hardware_coordination_locked:
+            return False
+        if not is_live_widget(self.station_window):
+            self.station_window = Singletestselection(
+                self, psu_owner=self.connection_worker,
+                instrument_registry=getattr(self, "instrument_registry", None),
+            )
+        else:
+            self.station_window.psu_owner = self.connection_worker
+            self.station_window.instrument_registry = getattr(self, "instrument_registry", None)
         # self.station_window.return_to_connection.connect(self.return_to_connection.emit)
-        self.station_window.show()
-        self.hide()
+        return navigate_screen(self, self.station_window)
     def on_reports_clicked(self):
         pdf_files = list(PDF_TEST_REPORTS_DIR.glob("*.pdf"))
 
@@ -544,103 +632,186 @@ class TestSelectionScreen(QMainWindow):
 
 
     def disconnect_and_return(self):
-        popup = DisconnectPopup(self)
-
-        # Ask first
-        if popup.exec_() != QDialog.Accepted:
+        if self._hardware_coordination_locked:
             return
-
-        # Show working state
+        if self._disconnect_worker is not None or self._disconnect_popup is not None:
+            return
         popup = DisconnectPopup(self)
-        popup.show()
+        self._disconnect_popup = popup
+        popup.yes_btn.clicked.connect(lambda: self._start_disconnect(popup))
+        popup.finished.connect(lambda _result: self._clear_disconnect_popup(popup))
+        popup.exec_()
+
+    def _clear_disconnect_popup(self, popup):
+        if self._disconnect_popup is popup:
+            self._disconnect_popup = None
+
+    def _start_disconnect(self, popup):
+        if popup is not self._disconnect_popup or self._disconnect_worker is not None:
+            return
+        if popup.state not in ("CONFIRMATION", "FAILED"):
+            return
+        self._disconnect_navigation_pending = False
+        self._disconnect_diagnostic = ""
         popup.set_working()
-        QApplication.processEvents()
+        app = QApplication.instance()
+        request_shutdown = getattr(app, "_request_psu_disconnect", None)
+        if callable(request_shutdown):
+            if not request_shutdown(
+                    self,
+                    lambda success, diagnostic, already_disconnected:
+                        self._on_disconnect_complete(success, diagnostic, already_disconnected)):
+                popup.set_failed("A PSU shutdown is already in progress.")
+                return
+            self._disconnect_worker = getattr(app, "_shutdown_thread", None)
+            if self._disconnect_worker is not None:
+                worker = self._disconnect_worker
+                worker.finished.connect(lambda w=worker: self._on_disconnect_worker_finished(w))
+            return
+        # Do not fall back to a screen-owned PSU transaction. The application
+        # coordinator is the only component allowed to quiesce consumers,
+        # resolve the authoritative handle/lock, and close the session.
+        popup.set_failed(
+            "The application PSU shutdown coordinator is unavailable. "
+            "No PSU shutdown was attempted."
+        )
+        print("[DISCONNECT] Application PSU shutdown coordinator unavailable")
 
-        success = self.perform_disconnect_handshake()
+    def _on_disconnect_worker_finished(self, worker):
+        if self._disconnect_worker is worker:
+            self._disconnect_worker = None
+        print("[DISCONNECT] Shutdown worker finished and cleaned up")
 
-        if success:
-           popup.set_success()
-           QTimer.singleShot(700, lambda: (popup.close(), self.return_to_connection.emit(), self.close()))
+    def _on_disconnect_complete(self, success, diagnostic, already_disconnected=False):
+        popup = self._disconnect_popup
+        if popup is None:
+            return
+        if not success:
+            popup.set_failed(diagnostic)
+            print(f"[DISCONNECT] Shutdown failed: {diagnostic}")
+            return
+        if already_disconnected:
+            popup.set_already_disconnected()
         else:
-            popup.set_failed()
+            popup.set_success()
+        self._disconnect_navigation_pending = True
+        print("[DISCONNECT] CH3 OFF verified; CH1 and CH2 output states were preserved")
+        QTimer.singleShot(700, self._finish_disconnect_navigation)
 
-
+    def _finish_disconnect_navigation(self):
+        if not self._disconnect_navigation_pending:
+            return
+        worker = self._disconnect_worker
+        if worker is not None and worker.isRunning():
+            QTimer.singleShot(100, self._finish_disconnect_navigation)
+            return
+        if worker is not None:
+            self._disconnect_worker = None
+        self._disconnect_navigation_pending = False
+        popup = self._disconnect_popup
+        if popup is not None:
+            popup.accept()
+        print("[NAV] Returning to Connection Screen after verified disconnect")
+        self.return_to_connection.emit()
+        self.close()
 
     def perform_disconnect_handshake(self) -> bool:
-        """
-        Disconnect sequence:
-        1. Find PSU and try to turn off all channels.
-        2. If that attempt fails, re-discover the PSU (fresh instrument handle)
-        and retry turning off all channels once.
-        Returns True if either attempt succeeded.
-        """
-        import pyvisa
+        """Verify only CH3 OFF on the authoritative ConnectionWorker session."""
+        from psu.psu_transactions import run_psu_transaction
 
-        def find_psu(resource_manager):
-            for resource in resource_manager.list_resources():
-                try:
-                    inst = resource_manager.open_resource(resource)
-                    inst.timeout = 2000
-                    idn = inst.query("*IDN?").strip()
-                    if "RIGOL" in idn.upper() and "DP8" in idn.upper():
-                        return inst
-                    inst.close()
-                except Exception:
-                    continue
-            return None
+        monitor = self.device_monitor
+        worker = self.connection_worker
+        if worker is None:
+            self._disconnect_diagnostic = "Authoritative ConnectionWorker PSU owner is unavailable."
+            return False
 
-        def turn_off_all_channels(inst):
-            for ch in [1, 2, 3]:
-                inst.write(f"INST:NSEL {ch}")
-                time.sleep(0.1)
-                inst.write("OUTP OFF")
-                time.sleep(0.1)
-
-        rm = None
-        psu_inst = None
-        shutdown_ok = False
-
-        # ---------- Attempt 1 ----------
+        paused = False
+        keep_monitor_paused = False
         try:
-            rm = pyvisa.ResourceManager()
-            psu_inst = find_psu(rm)
-            if psu_inst:
-                turn_off_all_channels(psu_inst)
-                shutdown_ok = True
-                print("[DISCONNECT] All PSU channels turned OFF (attempt 1)")
-            else:
-                print("[DISCONNECT] PSU not found (attempt 1)")
-        except Exception as e:
-            print(f"[DISCONNECT] Attempt 1 failed: {e}")
+            if monitor is not None:
+                if not monitor.pause_for_self_test():
+                    raise RuntimeError("Device Monitor could not quiesce PSU consumers")
+                paused = True
+            lock = getattr(worker, "psu_lock", None)
+            if lock is None:
+                raise RuntimeError("Shared ConnectionWorker PSU lock is unavailable")
+            if monitor is not None:
+                monitor_lock = getattr(monitor, "_psu_lock", None)
+                if monitor_lock is not None and monitor_lock is not lock:
+                    raise RuntimeError("Device Monitor does not share the ConnectionWorker PSU lock")
 
-        # ---------- Attempt 2: fresh PSU handle, retry ----------
-        if not shutdown_ok:
+            results = {}
+            def shutdown(inst):
+                inst.write("OUTP CH3,OFF")
+                raw = inst.query("OUTP? CH3")
+                state = str(raw).strip().upper()
+                results[3] = state
+                return state in ("OFF", "0")
+
+            verified = run_psu_transaction(worker, lock, None, shutdown)
+            if not verified:
+                raise RuntimeError(f"CH3 OFF was not verified (OUTP? CH3={results.get(3)!r})")
+            self._disconnect_diagnostic = ""
+            _disconnect_log("CH3 OFF verified; CH1 and CH2 output states were preserved")
+            self._set_disconnect_state_disconnected()
+            keep_monitor_paused = True
+            return True
+        except Exception as exc:
+            self._disconnect_diagnostic = str(exc)
+            _disconnect_log(f"CH3-only Disconnect failed: {self._disconnect_diagnostic}")
+            return False
+        finally:
+            if paused and not keep_monitor_paused and self.device_monitor is not None:
+                try:
+                    self.device_monitor.resume_after_self_test()
+                except Exception as exc:
+                    _disconnect_log(f"Device Monitor resume after failed Disconnect failed: {exc}")
+
+    def _set_disconnect_state_disconnected(self):
+        print("[DISCONNECT] ISTJ state marked disconnected for fresh connection-screen discovery")
+        worker = self.connection_worker
+        monitor = self.device_monitor
+        # DisconnectWorker has already paused Device Monitor (when present)
+        # and verified all outputs OFF. Close the owner handle only now, while
+        # holding the same I/O lock used by every PSU consumer.
+        owner_handle = getattr(worker, "psu_inst", None) if worker is not None else None
+        owner_lock = getattr(worker, "psu_lock", None) if worker is not None else None
+        if owner_handle is not None and owner_lock is not None:
             try:
-                if psu_inst:
-                    try:
-                        psu_inst.close()
-                    except Exception:
-                        pass
-                if rm is None:
-                    rm = pyvisa.ResourceManager()
-                psu_inst = find_psu(rm)
-                if psu_inst:
-                    turn_off_all_channels(psu_inst)
-                    shutdown_ok = True
-                    print("[DISCONNECT] All PSU channels turned OFF (attempt 2)")
-                else:
-                    print("[DISCONNECT] PSU not found (attempt 2)")
-            except Exception as e:
-                print(f"[DISCONNECT] Attempt 2 failed: {e}")
+                with owner_lock:
+                    # Close exactly the published ConnectionWorker handle that
+                    # completed the CH3 OFF transaction. The monitor registry
+                    # is a consumer cache and must not replace the owner handle.
+                    owner_handle.close()
+                    publish = getattr(worker, "publish_psu_session", None)
+                    if callable(publish):
+                        publish(None, "Test Selection verified PSU disconnect")
+                    else:
+                        worker.psu_inst = None
+            except Exception as exc:
+                print(f"[DISCONNECT] Verified PSU handle close failed: {exc}")
+        if worker is not None:
+            if getattr(worker, "psu_inst", None) is owner_handle:
+                worker.psu_inst = None
+            status = getattr(worker, "device_status", None)
+            if isinstance(status, dict):
+                status["PSU (Power Supply)"] = False
+                status["Microcontroller"] = False
+        if monitor is not None:
+            for key, message in (("psu", "Operator disconnected from test selection"),
+                                 ("istj", "ISTJ state reset for reconnection")):
+                monitor.registry.mark_disconnected(key, message, clear_handle=True)
+            if monitor._worker is not None:
+                monitor._worker.psu_inst = None
+                status = getattr(monitor._worker, "device_status", None)
+                if isinstance(status, dict):
+                    status["PSU (Power Supply)"] = False
+                    status["Microcontroller"] = False
 
-        if psu_inst:
-            try:
-                psu_inst.close()
-            except Exception:
-                pass
-        # never rm.close(): pyvisa's ResourceManager is process-wide and closing it
-        # would kill the PSU/DMM/scope sessions owned by the connection screen's worker.
-        # Just drop this local reference.
-        rm = None
-
-        return shutdown_ok
+    def closeEvent(self, event):
+        worker = self._disconnect_worker
+        if worker is not None and worker.isRunning():
+            print("[DISCONNECT] Ignoring window close until shutdown worker finishes")
+            event.ignore()
+            return
+        super().closeEvent(event)

@@ -3,6 +3,7 @@ from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
 from core.paths import RESOURCES_DIR
+from core.navigation import is_live_widget, navigate_screen
 from screens.single_test_interface import SingleTestScreen
 
 STATION_IMG = str(RESOURCES_DIR / "station box.png")  
@@ -237,9 +238,11 @@ class WarningDialog(QDialog):
 
 class StationBoxUI(QMainWindow):
 
-    def __init__(self,parent_window=None):
+    def __init__(self,parent_window=None, psu_owner=None, instrument_registry=None):
         super().__init__()
         self.parent_window = parent_window
+        self.psu_owner = psu_owner
+        self.instrument_registry = instrument_registry or getattr(parent_window, "instrument_registry", None)
         
         self.setWindowTitle("Station Box")
         self.setWindowIcon(QIcon(str(RESOURCES_DIR / "istj.png")))
@@ -433,9 +436,18 @@ class StationBoxUI(QMainWindow):
         central.setLayout(main_layout)
 
     def go_back(self):
-        if self.parent_window:
-            self.parent_window.show()
-        self.close()
+        if is_live_widget(self.parent_window):
+            return navigate_screen(self, self.parent_window)
+        app = QApplication.instance()
+        show_selection = getattr(app, "show_test_selection", None)
+        if callable(show_selection):
+            return bool(show_selection(source_screen=self))
+        return False
+
+    def _restore_after_single_test(self, test_screen):
+        if getattr(self, "single_test", None) is not test_screen:
+            return False
+        return navigate_screen(test_screen, self)
         
     def on_select_all_changed(self, state):
         """Propagate Select All → all individual checkboxes."""
@@ -503,26 +515,31 @@ class StationBoxUI(QMainWindow):
         print("Selected tests:", selected_tests)
 
         old = getattr(self, "single_test", None)
-        if old is not None:
+        if is_live_widget(old):
+            if old.test_running or old._has_active_background_workers():
+                old._begin_pending_exit("back")
+                return
             try:
                 old._stop_all_background_threads()
             except Exception:
                 pass
+        else:
+            self.single_test = None
 
         self.single_test = SingleTestScreen(
             selected_tests=selected_tests,
             previous_screen=self,
-            entry_mode="station"
+            entry_mode="station", psu_owner=self.psu_owner,
+            instrument_registry=self.instrument_registry,
         )
 
         app = QApplication.instance()
-        if hasattr(app, "current_screen"):
-            app.current_screen = self.single_test
+        self.single_test.return_to_test_selection.connect(
+            lambda test=self.single_test: self._restore_after_single_test(test)
+        )
         if hasattr(app, "on_disconnect_return"):
             self.single_test.return_to_connection.connect(app.on_disconnect_return)
-        self.single_test.show()
-
-        self.close()
+        navigate_screen(self, self.single_test)
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)

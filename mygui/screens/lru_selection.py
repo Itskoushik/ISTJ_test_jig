@@ -5,11 +5,14 @@ from PyQt5.QtGui import  *
 from core.paths import RESOURCES_DIR
 from screens.station_box import StationBoxUI
 from screens.junction_box import JunctionBoxUI
+from core.navigation import is_live_widget, navigate_screen
 
 class Singletestselection(QMainWindow):
-    def __init__(self, parent_window=None):
+    def __init__(self, parent_window=None, psu_owner=None, instrument_registry=None):
         super().__init__()
         self.parent_window = parent_window
+        self.psu_owner = psu_owner
+        self.instrument_registry = instrument_registry
         self.initUI()
         
     
@@ -121,12 +124,13 @@ class Singletestselection(QMainWindow):
       
         central_widget.setLayout(main_layout)
     def go_back(self):
-        if self.parent_window:
-            self.parent_window.show()
-            app = QApplication.instance()
-            if hasattr(app, "current_screen"):
-                app.current_screen = self.parent_window
-        self.close()
+        if is_live_widget(self.parent_window):
+            return navigate_screen(self, self.parent_window)
+        app = QApplication.instance()
+        show_selection = getattr(app, "show_test_selection", None)
+        if callable(show_selection):
+            return bool(show_selection(source_screen=self))
+        return False
     
     def create_card(self, title, button_text, button_color, card_type):
         """Create a selection card with title, icon placeholder, and button"""
@@ -221,15 +225,27 @@ class Singletestselection(QMainWindow):
     
     def on_station_selected(self):
         """Handle Station Box selection"""
-        self.station_window = StationBoxUI(parent_window=self)
-        self.station_window.show()
-        self.hide()
+        if not is_live_widget(getattr(self, "station_window", None)):
+            self.station_window = StationBoxUI(
+                parent_window=self, psu_owner=self.psu_owner,
+                instrument_registry=self.instrument_registry,
+            )
+        else:
+            self.station_window.psu_owner = self.psu_owner
+            self.station_window.instrument_registry = self.instrument_registry
+        return navigate_screen(self, self.station_window)
     
     def on_junction_selected(self):
         """Handle Junction Box selection"""
-        self.junction_window = JunctionBoxUI(parent_window=self)
-        self.junction_window.show()
-        self.hide()
+        if not is_live_widget(getattr(self, "junction_window", None)):
+            self.junction_window = JunctionBoxUI(
+                parent_window=self, psu_owner=self.psu_owner,
+                instrument_registry=self.instrument_registry,
+            )
+        else:
+            self.junction_window.psu_owner = self.psu_owner
+            self.junction_window.instrument_registry = self.instrument_registry
+        return navigate_screen(self, self.junction_window)
     
     @staticmethod
     def lighten_color(hex_color):

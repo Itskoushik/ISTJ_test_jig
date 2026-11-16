@@ -87,6 +87,10 @@ class RelayFailureGuard:
         screen.abort_event.set()      # unblocks/raises inside check_abort() immediately
 
         def _on_ok(result, popup):
+            # Abort Test owns cleanup once it has been requested. Rejecting
+            # this popup to unblock its waiter must not start a second worker.
+            if getattr(screen, "_abort_request_in_progress", False):
+                return
             worker = _GuardAbortThread(screen, reset_relays=False)  # never re-run set_default_states here
             worker.finished_ok.connect(lambda: setattr(self, "_tripped", False))
             screen._relay_guard_abort_worker = worker   # keep a reference alive
