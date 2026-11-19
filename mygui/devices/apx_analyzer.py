@@ -1,4 +1,5 @@
-﻿import os
+import os
+import sys
 import subprocess
 import time
 import threading
@@ -98,6 +99,19 @@ try:
     # APx API assemblies stay external and are never bundled in this app.
     clr.AddReference(str(_apx_api_dir / "AudioPrecision.API2.dll"))
     clr.AddReference(str(_apx_api_dir / "AudioPrecision.API.dll"))
+    # APx 9.2's remote OperatingMode property depends on this managed
+    # assembly. Make its installed directory visible to pythonnet's CLR
+    # resolver before the first remote API call; AddDllDirectory alone only
+    # affects native DLL lookup.
+    try:
+        _sb_services = next(_apx_install_dir.rglob("AudioPrecision.Om.SbServices.dll"), None)
+    except OSError:
+        _sb_services = None
+    if _sb_services is not None:
+        _sb_services_dir = str(_sb_services.parent)
+        if _sb_services_dir not in sys.path:
+            sys.path.insert(0, _sb_services_dir)
+        clr.AddReference(str(_sb_services))
     from AudioPrecision.API import *
     APX_API_AVAILABLE = True
 except Exception as _apx_import_error:
@@ -1057,6 +1071,10 @@ def _connect_apx_impl(log_callback=None):
                 )
             version = str(candidate.Version.SoftwareVersion)
             is_demo = bool(candidate.IsDemoMode)
+            # Version/demo queries can succeed while a later remote API
+            # property fails to deserialize a dependent APx assembly. Probe
+            # the property named in the APx startup failure before publishing.
+            _ = candidate.OperatingMode
             if is_demo:
                 APX_LAST_CONNECTION_DIAGNOSTIC = (
                     "APx software reports demo mode; analyzer automation is unavailable"

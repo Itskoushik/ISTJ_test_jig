@@ -119,7 +119,7 @@ def _find_matching_report(fingerprint: dict):
 # =========================================================
 # STEP 1 + 2 — create (or reuse) report, write all device dates into it
 # =========================================================
-def populate_calibration_report(calibration_data: dict) -> str:
+def populate_calibration_report(calibration_data: dict, template_path=None) -> str:
     """
     calibration_data: same shape as EquipmentSelfCheckScreen.calibration_data,
     i.e. {"PSU (Power Supply)": {"last": date(...), "due": date(...)}, ...}
@@ -130,6 +130,10 @@ def populate_calibration_report(calibration_data: dict) -> str:
     and write every known device's Last/Due date into it.
     """
     fingerprint = _fingerprint(calibration_data)
+    # Include the template identity so reports made for different racks are
+    # never incorrectly reused when their calibration dates happen to match.
+    if template_path is not None:
+        fingerprint["__template__"] = Path(template_path).name
 
     existing = _find_matching_report(fingerprint)
     if existing:
@@ -146,7 +150,7 @@ def populate_calibration_report(calibration_data: dict) -> str:
     next_num = (nums[-1] + 1) if nums else 1
     filename = f"{REPORT_BASENAME}{next_num:02d}"
 
-    create_calibration_report(filename=filename)  # sets the new file as active
+    create_calibration_report(filename=filename, template_path=template_path)  # sets the new file as active
 
     for device_name, cells in DEVICE_CELL_MAP.items():
         last_cell, due_cell = cells
@@ -390,13 +394,13 @@ def _open_with_default_viewer(path: Path):
 # =========================================================
 # PUBLIC ENTRY POINT
 # =========================================================
-def generate_and_print_calibration_report(calibration_data: dict) -> Path:
+def generate_and_print_calibration_report(calibration_data: dict, template_path=None) -> Path:
     """
     Full pipeline: create+populate calibration excel -> convert to PDF
     -> print (OS dialog) or fall back to opening the PDF.
     Returns the final PDF path. Raises CalibrationReportError on failure.
     """
-    xlsx_path = populate_calibration_report(calibration_data)
+    xlsx_path = populate_calibration_report(calibration_data, template_path=template_path)
     pdf_path = convert_calibration_to_pdf(xlsx_path)
     print_or_open_pdf(pdf_path)
     return pdf_path

@@ -98,12 +98,13 @@ def next_row(step=1):
 # =========================================================
 # CREATE CALIBRATION REPORT (duplicate of calibration_self.xlsx)
 # =========================================================
-def create_calibration_report(filename: str = None):
+def create_calibration_report(filename: str = None, template_path=None):
     global CURRENT_CALIBRATION_REPORT_PATH
 
-    if not TEMPLATE_PATH_CALIBRATION.exists():
+    template_path = Path(template_path or TEMPLATE_PATH_CALIBRATION)
+    if not template_path.exists():
         raise FileNotFoundError(
-            f"\n❌ CALIBRATION TEMPLATE NOT FOUND: {TEMPLATE_PATH_CALIBRATION}"
+            f"\n❌ CALIBRATION TEMPLATE NOT FOUND: {template_path}"
         )
 
     if filename:
@@ -118,7 +119,7 @@ def create_calibration_report(filename: str = None):
                 break
             num += 1
 
-    shutil.copy(str(TEMPLATE_PATH_CALIBRATION), str(new_path))
+    shutil.copy(str(template_path), str(new_path))
     CURRENT_CALIBRATION_REPORT_PATH = str(new_path)
 
     # ✅ Fix header/footer so openpyxl doesn't strip it on first open

@@ -15,6 +15,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas as rl_canvas
 from reportlab.lib import colors
 from db.db_paths import CALIBRATION_DB_PATH
+from db.db_paths import EXCEL_TEMPLATE_CALIBRATION, EXCEL_TEMPLATE_CALIBRATION_RACK1
 from screens.test_reports_screen import TestReportsScreen
 from core.calibration_report import generate_and_print_calibration_report, CalibrationReportError   
 from tests import self_audio_analyser,self_istj,self_dmm,self_oscilloscope,self_psu,self_ethernet,self_rs232,self_rs422
@@ -196,7 +197,14 @@ class EquipmentSelfCheckScreen(QMainWindow):
         # here anymore — that pattern is exactly what let a dead-but-non-None
         # VISA handle read as "Connected" in the UI.
         self.device_status = dict(device_status)
-        self.db = CalibrationDB()
+        # Rack 1 keeps the existing DB; Rack 2 stores dates separately.
+        self.active_rack = 1
+        calibration_db_path = (
+            CALIBRATION_DB_PATH
+            if self.active_rack == 1
+            else CALIBRATION_DB_PATH.with_name(f"calibration_rack{self.active_rack}.db")
+        )
+        self.db = CalibrationDB(calibration_db_path)
         self._disconnect_popup_shown: set = set()
         self._active_self_test_dialogs = []
         self._equipment_test_active = False
@@ -206,9 +214,17 @@ class EquipmentSelfCheckScreen(QMainWindow):
         self._equipment_test_status_lock = Lock()
         self._deferred_self_test_cleanup_errors = []
         _today = date.today()
+        #rack 1
         default_data = {
+            "PSU (POWER SUPPLY)":       {"last": date(2026, 9, 10),  "due": date(2027, 9, 10)},   # DP832
+            "AUDIO ANALYSER":           {"last": date(2026, 2, 3),  "due": date(2027, 2, 3)},   # APX525B
+            "DMM (DIGITAL MULTIMETER)": {"last": date(2026, 9, 10),  "due": date(2027, 9, 10)},   # DM3068
+            "OSCILLOSCOPE":             {"last": date(2026, 10, 22),  "due": date(2027, 10, 22)},   # TBS1072C
+        }
+        #rack 2
+        default_data_2 = {
             "PSU (POWER SUPPLY)":       {"last": date(2026, 3, 19),  "due": date(2027, 3, 19)},   # DP832
-            "AUDIO ANALYSER":           {"last": date(2026, 7, 15),  "due": date(2027, 7, 15)},   # APX52B
+            "AUDIO ANALYSER":           {"last": date(2026, 7, 15),  "due": date(2027, 7, 15)},   # APX525B
             "DMM (DIGITAL MULTIMETER)": {"last": date(2026, 3, 18),  "due": date(2027, 3, 18)},   # DM3068
             "OSCILLOSCOPE":             {"last": date(2026, 1, 28),  "due": date(2027, 1, 28)},   # TBS1072C
         }
@@ -220,10 +236,11 @@ class EquipmentSelfCheckScreen(QMainWindow):
             if data.get("last_test")
         }  # device_name -> "YYYY-MM-DD HH:MM" string
         # If DB empty → seed defaults
+        rack_default_data = default_data if self.active_rack == 1 else default_data_2
         if not self.calibration_data:
-            for device, dates in default_data.items():
+            for device, dates in rack_default_data.items():
                 self.db.upsert(device, dates["last"], dates["due"])
-            self.calibration_data = default_data
+            self.calibration_data = rack_default_data
         self.setWindowTitle("HAL - Equipment Self Check")
         self.setWindowIcon(QIcon(str(RESOURCES_DIR / "istj.png")))
         from core.screen_utils import responsive_size
@@ -1206,7 +1223,14 @@ class EquipmentSelfCheckScreen(QMainWindow):
         """
         self.logger.log("Print Calibration Report clicked", False)
         try:
-            pdf_path = generate_and_print_calibration_report(self.calibration_data)
+            template_path = (
+                EXCEL_TEMPLATE_CALIBRATION_RACK1
+                if self.active_rack == 1
+                else EXCEL_TEMPLATE_CALIBRATION
+            )
+            pdf_path = generate_and_print_calibration_report(
+                self.calibration_data, template_path=template_path
+            )
             self.logger.log(f"Calibration report ready: {pdf_path}", False)
         except CalibrationReportError as e:
             self.logger.log(f"Calibration report failed: {e}", True)

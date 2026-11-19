@@ -1,4 +1,4 @@
-﻿import sys
+import sys
 
 # Direct source launches install logging before Qt, Python.NET, or hardware
 # imports. Packaged launches use launcher.py for the same earlier boundary.
@@ -1261,7 +1261,12 @@ class HALApplication(QApplication):
                     screen=_diagnostic_attr(self, "current_screen"),
                     registry=_diagnostic_attr(self, "instrument_registry"),
                     owner=_diagnostic_psu_owner(self, _diagnostic_attr(self, "current_screen")),
-                    result="success" if success else "failed",
+                    result=(
+                        "completed_unverified"
+                        if success and not getattr(thread, "verified_off", False)
+                        and self.__dict__.get("_shutdown_action") != "disconnect"
+                        else "success" if success else "failed"
+                    ),
                     verified_off=getattr(thread, "verified_off", None))
         if self.__dict__.get("_shutdown_action", "exit") == "disconnect":
             self._finish_psu_shutdown_request(success, diagnostic, already_disconnected)

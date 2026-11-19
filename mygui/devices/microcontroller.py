@@ -52,7 +52,8 @@ def _log_mcu_details(log: Callable, port: str | None, info: dict | None):
     values = {
         "Manufacturer": "Zing Technologies",
         "Model": "ISTJ",
-        "Serial No": "7160-01",
+        # Some units use 71602-01; set this to 7160-01 when using that unit.
+        "Serial No": "71602-01",
         "Firmware": "00.01.01",
         "Port": port or "Not available",
         "Baud Rate": "115200",

@@ -24,6 +24,7 @@ class ApxGlobalReuseTests(unittest.TestCase):
         return SimpleNamespace(
             Version=SimpleNamespace(SoftwareVersion="9.2"),
             IsDemoMode=False,
+            OperatingMode="BenchMode",
         )
 
     def test_repeated_connect_reuses_same_healthy_object(self):
@@ -55,6 +56,27 @@ class ApxGlobalReuseTests(unittest.TestCase):
             self.assertEqual(apx_analyzer.connect_apx(), (True, session))
         constructor.assert_called_once_with()
         session.CreateNewProject.assert_not_called()
+
+    def test_running_process_is_not_published_when_operating_mode_probe_fails(self):
+        apx_analyzer.set_apx(None)
+
+        class IncompleteRemoteSession:
+            Version = SimpleNamespace(SoftwareVersion="9.2.0.27")
+            IsDemoMode = False
+
+            @property
+            def OperatingMode(self):
+                raise RuntimeError("SerializationException: SbServices unavailable")
+
+        candidate = IncompleteRemoteSession()
+        with patch.object(apx_analyzer, "_apx_process_count", side_effect=[1, 1]), \
+             patch.object(apx_analyzer, "APx500_Application", return_value=candidate):
+            connected, handle = apx_analyzer.connect_apx()
+
+        self.assertFalse(connected)
+        self.assertIsNone(handle)
+        self.assertIsNone(apx_analyzer.get_apx())
+        self.assertIn("SbServices unavailable", apx_analyzer.APX_LAST_CONNECTION_DIAGNOSTIC)
 
     def test_missing_session_launches_once_only_when_process_is_absent(self):
         apx_analyzer.set_apx(None)

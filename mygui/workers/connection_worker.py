@@ -219,8 +219,7 @@ class ConnectionWorker(QThread):
             )
         else:
             self.log_signal.emit(
-                "Connection phase passed: all required device sessions are ready "
-                "(APx physical hardware presence remains unverified by its installed API).",
+                "Connection phase passed: all required device sessions are ready ",
                 False,
             )
         self.connection_complete.emit(all_connected)                       
@@ -236,13 +235,12 @@ class ConnectionWorker(QThread):
                 inst.write("SYST:REM")          # enter remote control mode
                 time.sleep(0.2)
 
-                inst.write("INST:NSEL 3")       # select channel 3
-                time.sleep(0.1)
-
                 inst.write("SOUR3:VOLT 5.0")    # set voltage to 5 V
                 inst.write("SOUR3:CURR 1.0")    # set current limit to 1 A
 
-                inst.write("OUTP ON")           # enable output for CH3
+                # Address CH3 explicitly; do not depend on the PSU's
+                # currently selected channel to route the output command.
+                inst.write(":OUTP CH3,ON")
                 time.sleep(0.5)                 # let PSU settle
                 readback = str(inst.query("OUTP? CH3")).strip().upper()
                 if readback not in ("1", "ON"):

@@ -278,10 +278,11 @@ class APxSessionOwnerTests(unittest.TestCase):
         apx_analyzer.APX_SESSION_OWNER.bind_registry(registry)
         stale = SimpleNamespace(
             Version=SimpleNamespace(SoftwareVersion="9.2"), IsDemoMode=False,
+            OperatingMode="BenchMode",
         )
         replacement = SimpleNamespace(
             Version=SimpleNamespace(SoftwareVersion="9.2"), IsDemoMode=False,
-            CreateNewProject=MagicMock(),
+            OperatingMode="BenchMode", CreateNewProject=MagicMock(),
         )
         apx_analyzer.set_apx(stale)
         with patch.object(apx_analyzer, "_apx_process_count", return_value=1), \

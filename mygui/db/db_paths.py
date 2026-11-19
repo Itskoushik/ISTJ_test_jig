@@ -72,6 +72,7 @@ EXCEL_TEMPLATE_ALH2 = BUNDLE_DIR / "db" / "test_report_alh2.xlsx"
 EXCEL_TEMPLATE_ALH3 = BUNDLE_DIR / "db" / "test_report_alh3.xlsx"
 EXCEL_TEMPLATE_ALH4 = BUNDLE_DIR / "db" / "test_report_alh4.xlsx"
 EXCEL_TEMPLATE_CALIBRATION = BUNDLE_DIR / "db" / "calibration_self.xlsx"
+EXCEL_TEMPLATE_CALIBRATION_RACK1 = BUNDLE_DIR / "db" / "calibration_self_1.xlsx"
 EXCEL_TEMPLATE_SELF_TEST = BUNDLE_DIR / "db" / "self_test_template.xlsx"
 EXCEL_TEMPLATE_SELF_TEST_RS_ETHER = BUNDLE_DIR / "db" / "self_rs_ether.xlsx"
 
