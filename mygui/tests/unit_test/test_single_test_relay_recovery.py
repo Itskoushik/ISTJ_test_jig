@@ -79,7 +79,7 @@ class SingleTestRelayRecoveryIntegrationTests(unittest.TestCase):
         try:
             with patch.object(STM32RelayController, "sync", return_value=False), \
                  patch.object(STM32RelayController, "_last_sync_rx_empty", False), \
-                 patch.object(STM32RelayController, "recover_and_sync_once", return_value="ALREADY_SYNCED") as recover, \
+                 patch.object(STM32RelayController, "recover_and_sync_once", return_value="SYNC_CONFIRMED") as recover, \
                  patch.object(STM32RelayController, "_handle_relay_command_failure", side_effect=AssertionError("automatic recovery should succeed")):
                 self.assertTrue(STM32RelayController.send_with_retry(relay_command))
         finally:
@@ -112,11 +112,34 @@ class SingleTestRelayRecoveryIntegrationTests(unittest.TestCase):
             result = screen._recover_relay_failure("set_s32_on")
 
         self.assertEqual(result, "retry")
+        self.assertLess(events.index("W:SOUR3:CURR:PROT 1.2"),
+                        events.index("W:SOUR3:CURR:PROT:STAT ON"))
+        self.assertLess(events.index("W:SOUR3:CURR:PROT:STAT ON"),
+                        events.index("W::OUTP CH3,ON"))
         self.assertLess(events.index("W::OUTP CH3,ON"), events.index("SYNC"))
         self.assertLess(events.index("SYNC"), events.index("RESTORE"))
         restore.assert_called_once()
         self.assertTrue(screen._relay_recovery_pending_current_command)
         self.assertTrue(screen._relay_recovery_resume_pending)
+
+    def test_ch3_already_on_rearms_ocp_before_istj_sync(self):
+        events = []
+
+        class PSU:
+            def query(self, command):
+                events.append("Q:" + command)
+                return "ON"
+
+            def write(self, command):
+                events.append("W:" + command)
+
+        screen = self._screen(PSU())
+        with patch.object(STM32RelayController, "sync", side_effect=lambda: events.append("SYNC") or True):
+            self.assertEqual(screen._enable_ch3_and_sync_istj(), "SYNC_CONFIRMED")
+        self.assertEqual(events, [
+            "Q::OUTP? CH3", "W:SOUR3:CURR:PROT 1.2",
+            "W:SOUR3:CURR:PROT:STAT ON", "SYNC",
+        ])
 
     def test_invalid_psu_starts_existing_single_reconnect_once(self):
         class PSU:
@@ -133,12 +156,12 @@ class SingleTestRelayRecoveryIntegrationTests(unittest.TestCase):
         self.assertEqual(screen._recover_relay_failure("set_s32_on"), "retry")
         self.assertEqual(start_calls, [{"max_attempts": 5, "delay": 1.0}])
 
-    def test_empty_sync_response_is_already_synced_without_extra_recovery_exchange(self):
+    def test_empty_sync_response_is_unavailable(self):
         screen = self._screen(None)
         with patch.object(STM32RelayController, "sync", return_value=False) as sync, \
              patch.object(STM32RelayController, "_last_sync_rx_empty", True), \
-             patch.object(STM32RelayController, "recover_and_sync_once", side_effect=AssertionError("no second SYNC")):
-            self.assertEqual(screen._sync_istj_once(), "ALREADY_SYNCED")
+             patch.object(STM32RelayController, "recover_and_sync_once", side_effect=AssertionError("unexpected recovery")):
+            self.assertEqual(screen._sync_istj_once(), "CONTROLLER_UNAVAILABLE")
         sync.assert_called_once()
 
     def test_abort_prevents_single_test_istj_recovery(self):
@@ -219,9 +242,13 @@ class SingleTestRelayRecoveryIntegrationTests(unittest.TestCase):
 
         self.assertLess(events.index("SAVED_RELAYS_ACKED"), events.index("INTERRUPTED_RELAY_ACK"))
         ack = events.index("INTERRUPTED_RELAY_ACK")
+        ocp_limit = events.index("W:SOUR1:CURR:PROT 2.8")
+        ocp_on = events.index("W:SOUR1:CURR:PROT:STAT ON")
         on = events.index("W::OUTP CH1,ON")
         readback = events.index("Q::OUTP? CH1")
         self.assertLess(ack, on)
+        self.assertLess(ocp_limit, ocp_on)
+        self.assertLess(ocp_on, on)
         self.assertLess(on, readback)
         self.assertFalse(screen._relay_recovery_resume_pending)
         self.assertTrue(screen._ch1_output_enabled)

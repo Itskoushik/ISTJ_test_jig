@@ -18,17 +18,20 @@ class ConnectIstjReadinessTests(unittest.TestCase):
             STM32RelayController._default_state_conn,
             STM32RelayController._last_sync_error,
             STM32RelayController._last_sync_rx_empty,
+            STM32RelayController._session_registry,
         )
         STM32RelayController._cached_port = None
         STM32RelayController._default_state_conn = None
         STM32RelayController._last_sync_error = ""
         STM32RelayController._last_sync_rx_empty = False
+        STM32RelayController._session_registry = None
 
     def tearDown(self):
         (STM32RelayController._cached_port,
          STM32RelayController._default_state_conn,
          STM32RelayController._last_sync_error,
-         STM32RelayController._last_sync_rx_empty) = self.saved
+         STM32RelayController._last_sync_rx_empty,
+         STM32RelayController._session_registry) = self.saved
 
     @staticmethod
     def _ack():
@@ -59,7 +62,7 @@ class ConnectIstjReadinessTests(unittest.TestCase):
         expected_details = (
             "  Manufacturer: Zing Technologies",
             "  Model       : ISTJ",
-            "  Serial No   : 7160-01",
+            "  Serial No   : 71601-01",
             "  Firmware    : 00.01.01",
             "  Baud Rate   : 115200",
         )
@@ -90,7 +93,7 @@ class ConnectIstjReadinessTests(unittest.TestCase):
         expected_identity = (
             "  Manufacturer: Zing Technologies",
             "  Model       : ISTJ",
-            "  Serial No   : 7160-01",
+            "  Serial No   : 71601-01",
             "  Firmware    : 00.01.01",
             "  Baud Rate   : 115200",
         )
@@ -136,7 +139,7 @@ class ConnectIstjReadinessTests(unittest.TestCase):
         controller.write.assert_called_once()
         self.assertTrue(any("Port        : COM12" in msg for msg, _ in logs))
 
-    def test_empty_sync_is_reported_as_already_synced_with_actual_port(self):
+    def test_empty_sync_is_reported_as_failure_not_connected(self):
         controller = self._serial("COM42")
         port = SimpleNamespace(device="COM42", description="STM32", vid=0x0483)
         logs = []
@@ -144,10 +147,11 @@ class ConnectIstjReadinessTests(unittest.TestCase):
              patch.object(stm32_commands.serial, "Serial", return_value=controller), \
              patch.object(STM32RelayController, "_read_exact_frame", return_value=b""), \
              patch.object(stm32_commands.time, "sleep"):
-            self.assertTrue(discover_microcontroller(lambda msg, err: logs.append((msg, err))))
+            self.assertFalse(discover_microcontroller(lambda msg, err: logs.append((msg, err))))
 
-        self.assertTrue(any("already in sync" in msg for msg, _ in logs))
-        self.assertTrue(any("Port        : COM42" in msg for msg, _ in logs))
+        self.assertTrue(any(error and "synchronization failed" in msg for msg, error in logs))
+        self.assertFalse(any("connected successfully" in msg for msg, _ in logs))
+        self.assertEqual(controller.close.call_count, 10)
 
     def test_invalid_sync_fails_connect_without_claiming_success(self):
         controller = self._serial("COM42")
@@ -198,7 +202,7 @@ class ConnectIstjReadinessTests(unittest.TestCase):
              patch("workers.connection_worker.connect_apx", return_value=(True, object())), \
              patch("workers.connection_worker.reconnect_apx_session", return_value=(False, None, "mock APx unavailable")), \
              patch("workers.connection_worker.discover_microcontroller",
-                   side_effect=lambda _log: events.append("ISTJ") or True):
+                   side_effect=lambda _log, **_kwargs: events.append("ISTJ") or True):
             worker.run()
 
         self.assertLess(events.index("APx launched successfully ✓"),
@@ -208,14 +212,19 @@ class ConnectIstjReadinessTests(unittest.TestCase):
         self.assertLess(events.index("CH3"),
                         events.index("Searching for ISTJ controller…"))
 
-    def test_ch3_setup_requires_explicit_output_readback(self):
+    def test_ch3_setup_uses_channel_specific_commands_without_readback(self):
         worker = ConnectionWorker()
         worker.log_signal.connect(lambda *_args: None)
         psu = MagicMock()
-        psu.query.return_value = "OFF"
+        psu.query.side_effect = AssertionError("connection setup must not query output readback")
         with patch("workers.connection_worker.time.sleep"):
-            self.assertFalse(worker._initialize_psu_ch3(psu))
-        psu.query.assert_called_once_with("OUTP? CH3")
+            self.assertTrue(worker._initialize_psu_ch3(psu))
+        self.assertEqual(
+            [call.args[0] for call in psu.write.call_args_list],
+            ["SYST:REM", ":SOUR3:VOLT 5.0", ":SOUR3:CURR 1.0", ":OUTP CH3,ON"],
+        )
+        psu.query.assert_not_called()
+        self.assertNotIn("OUTP ON", [call.args[0] for call in psu.write.call_args_list])
 
 
 if __name__ == "__main__":

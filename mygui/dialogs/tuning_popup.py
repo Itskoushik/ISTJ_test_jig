@@ -196,6 +196,10 @@ class TuningPopup(QDialog):
         self.accept()
 
     def closeEvent(self, event):
+        if event.spontaneous():
+            logger = getattr(self.parent(), "log_signal", None)
+            if logger is not None:
+                logger.emit("Operator clicked Close", True)
         self.tuning_done.emit()
         event.accept()
         

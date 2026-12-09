@@ -160,11 +160,8 @@ class STM32RelayController:
     # single relay command. Only re-scanned when the cached port fails.
     _cached_port = None
     _last_sync_error = ""
-    # Set by sync() on its most recent attempt: True only when the port
-    # replied with zero bytes (not garbage, not "port not found"). That
-    # specific signature means the controller is alive and already synced,
-    # it just didn't re-ACK this probe — wait_until_ready() uses this to
-    # skip straight to relay restore instead of retrying sync() in a loop.
+    # Diagnostic marker only: an empty frame is never a successful SYNC.
+    # Kept for compatibility with code that inspects transport results.
     _last_sync_rx_empty = False
 
     # ── Persistent connection used ONLY by set_default_states(), reused
@@ -412,10 +409,9 @@ class STM32RelayController:
         else:
             status = readiness
 
-        if status in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
-            # Both statuses mean synchronization is ready. Require the
-            # established open handle for the discovered port, but do not
-            # add another protocol exchange after ALREADY_SYNCED.
+        if status == "SYNC_CONFIRMED":
+            # A successful readiness result requires an open session after
+            # SYNC returned its valid response.
             conn = cls._default_state_conn
             reported_port = readiness.get("port") if isinstance(readiness, dict) else None
             port = reported_port or cls._cached_port or getattr(conn, "port", None)
@@ -484,8 +480,6 @@ class STM32RelayController:
         Establish a usable ISTJ CONTROLLER communication path after PSU reconnect.
         Never raises. Returns one of:
             "SYNC_CONFIRMED"        — sync() validated normally
-            "ALREADY_SYNCED"        — sync() didn't validate but the cached port
-                                    still answers a lightweight version probe
             "CONTROLLER_UNAVAILABLE" — nothing worked after max_attempts
         Only the final exhaustion is logged red; intermediate misses are informational.
         """
@@ -499,19 +493,6 @@ class STM32RelayController:
             if cls.sync():
                 _log("✅ ISTJ CONTROLLER sync confirmed after PSU restore", False)
                 return "SYNC_CONFIRMED"
-
-            # A zero-byte reply on a port just validated by sync() means the
-            # controller is already synchronized. It is a benign response,
-            # and does not need a second health probe or another sync attempt.
-            if cls._last_sync_rx_empty and cls._cached_port is not None:
-                _log("ℹ ISTJ CONTROLLER already synchronized (empty sync reply).", False)
-                return "ALREADY_SYNCED"
-
-            # Non-empty invalid replies still require an independent valid
-            # response before allowing relay-dependent operations.
-            if cls._cached_port is not None and cls.get_device_info() is not None:
-                _log("ℹ ISTJ CONTROLLER already synchronized / pre-synced.", False)
-                return "ALREADY_SYNCED"
 
             if attempt < max_attempts:
                 _log(f"🔄 ISTJ CONTROLLER not ready yet — retrying... ({attempt}/{max_attempts})", False)
@@ -534,11 +515,8 @@ class STM32RelayController:
 
         Startup discovery and serial I/O run under ``_bus_lock``. Candidate
         selection uses the existing USB VID/description filter. A valid sync
-        ACK confirms communication; an empty response is accepted as the
-        established ALREADY_SYNCED condition after enumeration, successful
-        open and successful sync write. pySerial represents both an intentional
-        empty response and a no-byte read timeout as b'', so this code cannot
-        distinguish those cases and currently maps both to ALREADY_SYNCED.
+        ACK confirms communication whether or not ISTJ was already synced.
+        Empty and invalid responses are failures.
 
         ``return_metadata=True`` keeps the legacy string result as the default
         while returning the exact successful port for callers that need to
@@ -673,14 +651,11 @@ class STM32RelayController:
                             print(f"[ISTJ SYNC] COM connection recovered and SYNC confirmed port={port_name}")
                             print(f"[ISTJ RECOVERY] Replacement session published port={port_name}")
                             return readiness_result("SYNC_CONFIRMED", port_name)
-                        if cls._last_sync_rx_empty:
-                            cls._last_sync_error = ""
-                            print(f"[ISTJ SYNC] COM connection recovered port={port_name}")
-                            print(f"[ISTJ RECOVERY] Replacement session published port={port_name}")
-                            print(f"[ISTJ SYNC] ALREADY_SYNCED port={port_name}")
-                            return readiness_result("ALREADY_SYNCED", port_name)
-
-                        attempt_error = "ISTJ synchronization response was invalid."
+                        attempt_error = (
+                            f"ISTJ returned no SYNC response on {port_name}."
+                            if cls._last_sync_rx_empty else
+                            "ISTJ synchronization response was invalid."
+                        )
                     except Exception as exc:
                         cls._last_sync_rx_empty = False
                         print(f"[ISTJ SYNC] Transmission failed port={port_name} error={type(exc).__name__}: {exc}")
@@ -804,7 +779,7 @@ class STM32RelayController:
                 return "ABORTED"
             status = readiness.get("status") if isinstance(readiness, dict) else readiness
             error = readiness.get("error", "") if isinstance(readiness, dict) else ""
-            if status in ("ALREADY_SYNCED", "SYNC_CONFIRMED"):
+            if status == "SYNC_CONFIRMED":
                 print(
                     f"[ISTJ SYNC] {status} elapsed_s={time.monotonic()-started:.3f} "
                     f"attempt={attempt} thread_id={threading.get_ident()}"
@@ -2002,7 +1977,7 @@ class STM32RelayController:
             initial_sync_status = cls.recover_and_sync_once(
                 screen=screen, abort_event=screen.abort_event,
             )
-            initial_sync_ok = initial_sync_status in ("SYNC_CONFIRMED", "ALREADY_SYNCED")
+            initial_sync_ok = initial_sync_status == "SYNC_CONFIRMED"
         else:
             initial_sync_status = None
             initial_sync_ok = cls.sync()
@@ -2012,15 +1987,6 @@ class STM32RelayController:
             screen._skip_relay_reset_on_abort = False
             screen._psu_ready_event.set()
             return "retry"
-
-        if (initial_sync_status is None and cls._last_sync_rx_empty
-                and cls._ch3_is_on(screen)):
-            print("[RELAY RECOVERY][SELF TEST] sync() empty reply, CH3 ON — "
-                  "board already synced (benign).")
-            screen._relay_error_active = False
-            screen._skip_relay_reset_on_abort = False
-            screen._psu_ready_event.set()
-            return "benign"
 
         # ── Step 2: no response at all — ISTJ USB / PSU CH3 / PSU power ──
         print("[RELAY RECOVERY][SELF TEST] sync() got no response at all.")
@@ -2158,10 +2124,10 @@ class STM32RelayController:
             retry_sync_status = cls.recover_and_sync_once(
                 screen=screen, abort_event=screen.abort_event,
             )
-            retry_sync_ok = retry_sync_status in ("SYNC_CONFIRMED", "ALREADY_SYNCED")
+            retry_sync_ok = retry_sync_status == "SYNC_CONFIRMED"
         else:
             retry_sync_status = None
-            retry_sync_ok = cls.sync() or cls._last_sync_rx_empty
+            retry_sync_ok = cls.sync()
         if retry_sync_ok:
             print("[RELAY RECOVERY][SELF TEST] Re-sync succeeded — retrying relay command.")
             # A CH3 power loss resets board relay state. Restore the
@@ -3065,8 +3031,8 @@ class STM32RelayController:
         port — just re-sends the sync frame on it, no new open. Only opens
         fresh if there's no live connection yet, or the reused one just failed.
         """
-        # A no-port/open/transport failure must never inherit an empty-sync
-        # marker from an earlier transaction and be mistaken for ALREADY_SYNCED.
+        # A no-port/open/transport failure must never inherit an empty-SYNC
+        # marker from an earlier transaction and be mistaken for a valid ACK.
         cls._last_sync_rx_empty = False
         cls._last_sync_error = ""
         tx = bytearray([0x02, 0x35, 0x02, 0xFF, 0x00, 0x98, 0x03, 0x0D])
@@ -3093,12 +3059,6 @@ class STM32RelayController:
                 print(f"[ISTJ SYNC RX] Response received port={port_device} bytes={rx.hex(' ') if rx else '<empty>'}")
                 cls._last_sync_rx_empty = (len(rx) == 0)
                 if not _validate_sync(rx):
-                    if cls._last_sync_rx_empty:
-                        if not cls._publish_connection_locked(ser, port_device, expected_generation):
-                            raise RuntimeError(cls._last_default_state_error or "Could not publish ISTJ session")
-                        cls._last_sync_error = ""
-                        print(f"[ISTJ SYNC] ALREADY_SYNCED port={port_device}")
-                        return False
                     cls._last_sync_error = (
                         f"Invalid sync response from {port_device}: "
                         f"{rx.hex(' ') if rx else '<empty response>'}"
@@ -3142,17 +3102,6 @@ class STM32RelayController:
                             raise RuntimeError(cls._last_default_state_error or "Could not publish ISTJ session")
                         cls._last_sync_error = ""
                         return True
-                    if cls._last_sync_rx_empty:
-                        # Zero-byte reply on a port we already trust: the
-                        # controller is alive and pre-synced, it just didn't
-                        # re-ACK this probe. Keep the port for the independent
-                        # get_device_info() readiness probe; an empty reply
-                        # alone is not enough to authorize relay operations.
-                        if not cls._publish_connection_locked(ser, cls._cached_port, expected_generation):
-                            raise RuntimeError(cls._last_default_state_error or "Could not publish ISTJ session")
-                        cls._last_sync_error = ""
-                        print(f"[ISTJ SYNC] ALREADY_SYNCED port={cls._cached_port}")
-                        return False
                     cls._last_sync_error = (
                         f"Invalid sync response on cached port {cls._cached_port}: "
                         f"{rx.hex(' ') if rx else '<empty response>'}"
@@ -3173,20 +3122,12 @@ class STM32RelayController:
             if cls._cached_port is not None:
                 if _try_port(cls._cached_port):
                     return True
-                if cls._last_sync_rx_empty:
-                    # Same case as above but via the non-reused fast path:
-                    # cached port answered with zero bytes. Keep trusting
-                    # it instead of forcing a full USB rescan.
-                    return False
                 cls._cached_port = None
 
             for port in cls._get_stm32_ports():
                 if _try_port(port.device):
                     cls._cached_port = port.device
                     return True
-                if cls._last_sync_rx_empty:
-                    cls._cached_port = port.device
-                    return False
             if not cls._last_sync_error:
                 cls._last_sync_error = "No ISTJ COM port returned a valid synchronization response."
             print(f"[ISTJ SYNC] Controller unavailable before transmission: {cls._last_sync_error}")

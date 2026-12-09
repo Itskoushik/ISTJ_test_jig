@@ -291,6 +291,14 @@ class OperatorInfoPopup(QDialog):
     def get_result(self):
         return self.result_status, self.operator_response
 
+    def closeEvent(self, event):
+        # The window-manager close button is an operator action. Keep it
+        # distinguishable from Yes/No and OK so the APx audible workflow can
+        # mute its monitor on the worker thread before continuing.
+        if event.spontaneous():
+            self.operator_response = "CLOSE"
+        super().closeEvent(event)
+
     def set_dynamic_text(self, html: str):
         """Push live HTML into the dynamic label. Thread-safe via Qt signal."""
         if self.dynamic_label is not None and self.isVisible():

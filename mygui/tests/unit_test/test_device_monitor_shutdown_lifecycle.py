@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5.QtCore import QEventLoop, QThread, QTimer
+from PyQt5.QtCore import QCoreApplication, QEvent, QEventLoop, QThread, QTimer
 from PyQt5.QtWidgets import QApplication
 
 from devices.device_monitor import DeviceMonitor, _DeviceReconnectThread, _DeviceRemovalThread
@@ -74,6 +74,11 @@ class DeviceMonitorShutdownLifecycleTests(unittest.TestCase):
         self.assertTrue(outcomes, "monitor shutdown did not complete")
         self.assertEqual(outcomes[-1], (True, ""))
 
+    def _dispose_monitor(self, monitor):
+        monitor._reconnect_timer.stop()
+        monitor.deleteLater()
+        QCoreApplication.sendPostedEvents(monitor, QEvent.DeferredDelete)
+
     def test_reconnect_worker_is_retained_until_actual_finished_and_shutdown_is_async(self):
         monitor = DeviceMonitor(registry=InstrumentRegistry())
         job = _BlockedJob()
@@ -120,6 +125,151 @@ class DeviceMonitorShutdownLifecycleTests(unittest.TestCase):
         del monitor._recovery_context.job
         job.release.set()
         self._wait_for_shutdown(monitor)
+
+    def test_equipment_navigation_cancels_recovery_without_invalidating_shared_session(self):
+        registry = InstrumentRegistry()
+        shared_psu = object()
+        registry.publish("psu", shared_psu, resource_name="MOCK::PSU")
+        monitor = DeviceMonitor(registry=registry)
+        self.addCleanup(self._dispose_monitor, monitor)
+        ui_name = "PSU (Power Supply)"
+        job = _BlockedJob()
+        job.lifecycle_generation = monitor._lifecycle_generation
+        job.device_generation = monitor._reconnect_generations[ui_name]
+        job.registry_generation = registry.get("psu").generation
+        monitor._reconnect_jobs[ui_name] = job
+        job.start()
+        self.assertTrue(job.entered.wait(1.0))
+        monitor._invoke_timer_owner = MagicMock(return_value=True)
+
+        self.assertTrue(monitor.pause_equipment_monitoring())
+        self.assertFalse(monitor._monitoring_active)
+        self.assertTrue(job.cancel_event.is_set())
+        self.assertTrue(job.isInterruptionRequested())
+        self.assertFalse(monitor._reconnect_job_is_current(job))
+        self.assertTrue(registry.get("psu").connected)
+        self.assertIs(registry.get("psu").handle, shared_psu)
+
+        job.release.set()
+        self.assertTrue(job.wait(1000))
+        monitor._reconnect_jobs.clear()
+        monitor._invoke_timer_owner.assert_called_once_with("_stop_reconnect_timer_on_owner")
+
+    def test_equipment_navigation_cancels_dmm_and_scope_jobs_without_retiring_sessions(self):
+        for ui_name, key in (
+                ("DMM (Digital Multimeter)", "dmm"),
+                ("Oscilloscope", "oscilloscope")):
+            with self.subTest(device=ui_name):
+                registry = InstrumentRegistry()
+                shared_handle = object()
+                registry.publish(key, shared_handle, resource_name=f"MOCK::{key}")
+                monitor = DeviceMonitor(registry=registry)
+                self.addCleanup(self._dispose_monitor, monitor)
+                monitor._invoke_timer_owner = MagicMock(return_value=True)
+                job = type("RecoveryJob", (), {})()
+                job.ui_name = ui_name
+                job.job_id = f"test-{key}"
+                job.lifecycle_generation = monitor._lifecycle_generation
+                job.device_generation = monitor._reconnect_generations[ui_name]
+                job.registry_generation = registry.get(key).generation
+                job.cancel_event = threading.Event()
+                job.requestInterruption = MagicMock()
+                monitor._reconnect_jobs[ui_name] = job
+                monitor._recovery_context.job = job
+
+                self.assertTrue(monitor.pause_equipment_monitoring())
+                replacement = object()
+                self.assertTrue(job.cancel_event.is_set())
+                job.requestInterruption.assert_called_once_with()
+                self.assertFalse(monitor._reconnect_job_is_current(job))
+                self.assertIsNone(monitor.publish_session(
+                    key, replacement, resource_name=f"MOCK::{key}-replacement",
+                ))
+                self.assertTrue(registry.get(key).connected)
+                self.assertIs(registry.get(key).handle, shared_handle)
+                del monitor._recovery_context.job
+                monitor._reconnect_jobs.clear()
+                monitor._reconnect_timer.stop()
+
+    def test_equipment_resume_reuses_registry_dmm_and_scope_handles(self):
+        from core import dmm_reader
+        previous_dmm = dmm_reader._dmm
+        registry = InstrumentRegistry()
+        shared_dmm = object()
+        shared_scope = object()
+        registry.publish("dmm", shared_dmm, resource_name="MOCK::DMM")
+        registry.publish("oscilloscope", shared_scope, resource_name="MOCK::SCOPE")
+        monitor = DeviceMonitor(registry=registry)
+        self.addCleanup(self._dispose_monitor, monitor)
+        monitor._invoke_timer_owner = MagicMock(return_value=True)
+        monitor._psu_lock = threading.RLock()
+
+        class ExistingListener:
+            def __init__(self, device_type, resource):
+                self.device_type = device_type
+                self.resource = resource
+                self._running = True
+
+            def isRunning(self):
+                return True
+
+        dmm_listener = ExistingListener(DeviceType.DMM, shared_dmm)
+        scope_listener = ExistingListener(DeviceType.OSC, shared_scope)
+        monitor._listeners = [dmm_listener, scope_listener]
+        worker = type("ConnectionOwner", (), {})()
+        worker.psu_lock = threading.RLock()
+        worker.device_status = {}
+        worker.resource_managers = {}
+        worker.psu_inst = None
+        worker.dmm_connection = None
+        worker.oscilloscope_connection = None
+        monitor._worker = worker
+
+        try:
+            monitor.resume_equipment_monitoring(worker)
+            self.assertIs(worker.dmm_connection, shared_dmm)
+            self.assertIs(worker.oscilloscope_connection, shared_scope)
+            self.assertIs(dmm_reader._dmm, shared_dmm)
+            self.assertIs(dmm_listener.resource, registry.get("dmm").handle)
+            self.assertIs(scope_listener.resource, registry.get("oscilloscope").handle)
+            self.assertEqual(len(monitor._listeners), 2)
+        finally:
+            dmm_reader._dmm = previous_dmm
+            monitor._reconnect_timer.stop()
+
+    def test_equipment_resume_rebinds_listener_to_shared_owner_lock_and_registry_handle(self):
+        registry = InstrumentRegistry()
+        shared_psu = object()
+        registry.publish("psu", shared_psu, resource_name="MOCK::PSU")
+        monitor = DeviceMonitor(registry=registry)
+        self.addCleanup(self._dispose_monitor, monitor)
+        monitor._invoke_timer_owner = MagicMock(return_value=True)
+        monitor._rebind_listeners_to_registry = MagicMock()
+        old_owner = object()
+        old_lock = threading.RLock()
+        listener = type("Listener", (), {})()
+        listener.device_type = DeviceType.PSU
+        listener.psu_owner = old_owner
+        listener.psu_lock = old_lock
+        monitor._listeners = [listener]
+        new_lock = threading.RLock()
+        worker = type("ConnectionOwner", (), {})()
+        worker.psu_lock = new_lock
+        worker.device_status = {}
+        worker.resource_managers = {}
+        worker.psu_inst = None
+        worker.dmm_connection = None
+        worker.oscilloscope_connection = None
+
+        monitor.resume_equipment_monitoring(worker)
+
+        self.assertIs(monitor._psu_lock, new_lock)
+        self.assertIs(listener.psu_lock, new_lock)
+        self.assertIs(listener.psu_owner, worker)
+        self.assertIs(worker.psu_inst, shared_psu)
+        self.assertIs(registry.get("psu").handle, shared_psu)
+        monitor._rebind_listeners_to_registry.assert_called_once_with()
+        monitor._invoke_timer_owner.assert_called_once_with("_start_reconnect_timer_on_owner")
 
     def test_new_recovery_scheduling_is_rejected_while_shutdown_pending(self):
         monitor = DeviceMonitor(registry=InstrumentRegistry())

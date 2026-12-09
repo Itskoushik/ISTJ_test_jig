@@ -1,4 +1,4 @@
-import sys
+﻿import sys
 
 # Direct source launches install logging before Qt, Python.NET, or hardware
 # imports. Packaged launches use launcher.py for the same earlier boundary.
@@ -260,8 +260,6 @@ sys.excepthook = except_hook
 def _shutdown_psu_channels(channels, existing_psu=None, psu_lock=None,
                            channel_results=None, *, owner=None) -> bool:
     """Turn only the requested outputs OFF and verify them in one transaction."""
-    from psu.psu_transactions import run_psu_transaction
-
     if (owner is None and existing_psu is None) or psu_lock is None:
         print("[PSU] Shutdown refused: registered PSU handle or shared lock is unavailable.")
         return False
@@ -367,12 +365,7 @@ def shutdown_psu_all_channels(existing_psu=None, psu_lock=None, channel_results=
 
 def shutdown_psu_all_channels_best_effort(existing_psu=None, psu_lock=None,
                                           channel_results=None, *, owner=None) -> bool:
-    """Attempt CH1/CH2/CH3 OFF writes without querying output state.
-
-    The exit transaction uses bounded lock acquisition and records each write
-    independently. A True return means all three writes were attempted; it
-    never means the physical outputs were verified OFF.
-    """
+    """Send one channel-specific OFF write per output, without readback queries."""
     from psu.psu_transactions import run_psu_transaction
 
     if (owner is None and existing_psu is None) or psu_lock is None:
@@ -399,42 +392,54 @@ def shutdown_psu_all_channels_best_effort(existing_psu=None, psu_lock=None,
 
     def switch_off(inst):
         for channel in (1, 2, 3):
-            command = f"OUTP CH{channel},OFF"
+            command = f":OUTP CH{channel},OFF"
             crash_event(
                 "PSU_EXIT_OFF_COMMAND_STARTED", resource_key="psu", owner=owner,
                 handle_id=hex(id(inst)), channel=channel, command=command,
-                verified_off=False,
+                verification_performed=False,
             )
             try:
                 inst.write(command)
                 results[channel] = {
-                    "command_attempted": True, "write_succeeded": True,
-                    "verified_off": False, "verification_performed": False,
+                    "command_attempted": True,
+                    "write_succeeded": True,
+                    "verified_off": False,
+                    "verification_performed": False,
+                    "detail": "OFF command sent; output state not queried by configuration",
                 }
-                print(f"[PSU] Application exit command sent: {command}")
+                print(f"[PSU] Application exit CH{channel} OFF command sent (no readback)")
                 crash_event(
                     "PSU_EXIT_OFF_COMMAND_COMPLETED", resource_key="psu", owner=owner,
                     handle_id=hex(id(inst)), channel=channel, command=command,
                     write_succeeded=True, verified_off=False,
+                    verification_performed=False,
                 )
             except Exception as exc:
+                detail = f"{type(exc).__name__}: {exc}"
                 results[channel] = {
-                    "command_attempted": True, "write_succeeded": False,
-                    "verified_off": False, "verification_performed": False,
-                    "detail": f"{type(exc).__name__}: {exc}",
+                    "command_attempted": True,
+                    "write_succeeded": False,
+                    "verified_off": False,
+                    "verification_performed": False,
+                    "detail": detail,
                 }
-                print(f"[PSU] Application exit command failed: {command}: {type(exc).__name__}: {exc}")
+                print(f"[PSU] Application exit CH{channel} OFF write failed; {detail}")
                 crash_event(
                     "PSU_EXIT_OFF_COMMAND_FAILED", resource_key="psu", owner=owner,
                     handle_id=hex(id(inst)), channel=channel, command=command,
                     write_succeeded=False, verified_off=False,
+                    verification_performed=False,
                     exception_type=type(exc).__name__, exception_message=str(exc),
                 )
 
     try:
-        run_psu_transaction(
-            owner, psu_lock, existing_psu, switch_off, lock_timeout=5.0,
-        )
+        with psu_lock:
+            inst = getattr(owner, "psu_inst", None) if owner is not None else existing_psu
+            if inst is None:
+                raise RuntimeError("The published PSU session is unavailable")
+            if existing_psu is not None and inst is not existing_psu:
+                raise RuntimeError("The PSU owner changed before application-close OFF writes")
+            switch_off(inst)
     except Exception as exc:
         print(f"[PSU] Application exit OFF command transaction unavailable: {type(exc).__name__}: {exc}")
         for channel in (1, 2, 3):
@@ -452,10 +457,10 @@ def shutdown_psu_all_channels_best_effort(existing_psu=None, psu_lock=None,
                 )
     if channel_results is not None:
         channel_results.update(results)
-    complete = all(results.get(ch, {}).get("command_attempted", False) for ch in (1, 2, 3))
-    print("[PSU] Application exit: all three OFF commands attempted; physical output state was not verified."
-          if complete else "[PSU] Application exit: one or more OFF commands could not be sent; physical output state is unknown.")
-    return complete
+    commands_sent = all(results.get(ch, {}).get("write_succeeded", False) for ch in (1, 2, 3))
+    print("[PSU] Application exit: CH1/CH2/CH3 OFF commands sent; no output readback performed."
+          if commands_sent else "[PSU] Application exit: one or more OFF writes failed; output state was not queried.")
+    return commands_sent
 
 
 class PSUShutdownThread(QThread):
@@ -478,7 +483,122 @@ class PSUShutdownThread(QThread):
         self.apx_shutdown_verified = False
         self.apx_shutdown_diagnostic = ""
 
+    def _recover_and_verify_exit_shutdown(self, previous_handle, psu_lock):
+        """Try a separately validated PSU session without retiring the owner handle.
+
+        Keep the current session published until the candidate has confirmed
+        CH1, CH2, and CH3 OFF. The failed handle remains available on the owner
+        for process teardown and postmortem diagnosis.
+        """
+        owner = self.owner
+        if owner is None or psu_lock is None:
+            return False, "No authoritative PSU owner is available for recovery."
+        managers = getattr(owner, "resource_managers", None)
+        manager = managers.get("psu") if isinstance(managers, dict) else None
+        resource = getattr(owner, "psu_connection", None) or getattr(
+            previous_handle, "resource_name", None,
+        )
+        if manager is None or not resource:
+            return False, "Saved PSU resource or VISA manager is unavailable for targeted recovery."
+
+        from psu.psu_transactions import get_psu_recovery_lock
+        recovery_lock = get_psu_recovery_lock(owner, psu_lock)
+        with recovery_lock:
+            with psu_lock:
+                current = getattr(owner, "psu_inst", None)
+                if current is not previous_handle:
+                    return False, "PSU owner changed during shutdown; replacement was not attempted."
+
+                from psu.psu_helpers import open_fresh_dp832_session
+                candidates = [(manager, "registered VISA manager")]
+                last_error = "No validated DP832 candidate was available."
+                candidate_index = 0
+                while candidate_index < len(candidates):
+                    candidate_manager, manager_label = candidates[candidate_index]
+                    candidate_index += 1
+                    candidate = None
+                    try:
+                        candidate, candidate_resource, identity = open_fresh_dp832_session(
+                            candidate_manager,
+                            psu_lock,
+                            preferred_resource=resource,
+                            expected_identity=getattr(owner, "psu_identity", None),
+                            lock_held=True,
+                            targeted_discovery=True,
+                        )
+                        candidate_results = {}
+                        verified = _shutdown_psu_channels(
+                            (1, 2, 3), candidate, psu_lock, candidate_results,
+                        )
+                        if not verified:
+                            last_error = (
+                                f"{manager_label} candidate {candidate_resource!r} did not "
+                                f"verify all outputs OFF: {candidate_results!r}"
+                            )
+                            try:
+                                candidate.close()
+                            except Exception:
+                                pass
+                            continue
+
+                        # Keep the previous object for diagnostics; publish the
+                        # replacement only after it has proven every output OFF.
+                        owner.previous_psu_inst = previous_handle
+                        publish = getattr(owner, "publish_psu_session", None)
+                        if callable(publish):
+                            publish(
+                                candidate,
+                                "Application exit validated replacement PSU and verified all outputs OFF",
+                                resource_name=candidate_resource,
+                                identity=identity,
+                                resource_manager=candidate_manager,
+                            )
+                        else:
+                            owner.psu_inst = candidate
+                            owner.psu_connection = candidate_resource
+                            owner.psu_identity = identity
+                            managers["psu"] = candidate_manager
+                        self.psu = candidate
+                        self.channel_results = candidate_results
+                        print(
+                            f"[PSU EXIT RECOVERY] Recovered with {manager_label}; "
+                            f"all channels verified OFF; old_handle={id(previous_handle)} "
+                            f"new_handle={id(candidate)}"
+                        )
+                        crash_event(
+                            "PSU_EXIT_RECOVERY_VERIFIED", screen=self.active_screen,
+                            resource_key="psu", owner=owner,
+                            previous_handle_id=hex(id(previous_handle)),
+                            replacement_handle_id=hex(id(candidate)),
+                            resource_name=candidate_resource,
+                            verified_off=True, channel_results=candidate_results,
+                        )
+                        return True, "Replacement PSU session verified all channels OFF."
+                    except Exception as exc:
+                        last_error = f"{manager_label}: {type(exc).__name__}: {exc}"
+                        print(f"[PSU EXIT RECOVERY] {last_error}")
+                        if candidate is not None:
+                            try:
+                                candidate.close()
+                            except Exception:
+                                pass
+                        if candidate_index == 1:
+                            try:
+                                from devices import power_supply
+                                fresh_manager = power_supply.recover_resource_manager()
+                                if fresh_manager is not manager:
+                                    candidates.append((fresh_manager, "recovered VISA manager"))
+                            except Exception as manager_error:
+                                print(
+                                    "[PSU EXIT RECOVERY] Could not prepare a fresh VISA manager: "
+                                    f"{type(manager_error).__name__}: {manager_error}"
+                                )
+                return False, last_error
+
     def run(self):
+        # Early exits (such as an unavailable PSU session) must still leave a
+        # well-defined result for the shutdown exception handler.
+        verified_off = False
         monitor_paused = False
         monitor = self.monitor
         shutdown_stage = "cancel_consumers"
@@ -527,13 +647,20 @@ class PSUShutdownThread(QThread):
                     workers.append(self.owner)
                 workers.extend(self.coordinator_workers)
                 for worker in workers:
+                    request_shutdown = getattr(worker, "request_shutdown", None)
+                    if callable(request_shutdown):
+                        request_shutdown()
                     if worker is not None and worker is not QThread.currentThread():
                         try:
                             running = worker.isRunning()
                         except (AttributeError, RuntimeError):
                             running = False
-                        if running and not worker.wait(12000):
-                            raise RuntimeError("Active PSU worker did not stop for application shutdown")
+                        if running:
+                            timeout_ms = 45000 if callable(request_shutdown) else 12000
+                            if not worker.wait(timeout_ms):
+                                raise RuntimeError(
+                                    "Active connection/PSU worker did not stop for application shutdown"
+                                )
                 reconnect_lock = getattr(screen, "_reconnect_lock", None)
                 if reconnect_lock is not None:
                     acquired = reconnect_lock.acquire(timeout=12.0)
@@ -587,7 +714,7 @@ class PSUShutdownThread(QThread):
                 self.shutdown_state = "session_unavailable_unknown"
                 self.diagnostic = resolution or "PSU session unavailable; physical output state is UNKNOWN."
                 if self.owner is not None:
-                    self.owner._psu_shutdown_unverified = True
+                    self.owner._psu_shutdown_unverified = not verified_off
                 print(f"[PSU] Shutdown not verified: {self.diagnostic}")
                 if monitor_paused:
                     monitor._shutdown_in_progress = False
@@ -652,22 +779,23 @@ class PSUShutdownThread(QThread):
             else:
                 shutdown_stage = "application_exit_channel_off_commands"
                 shutdown_commands_started = True
-                all_attempted = shutdown_psu_all_channels_best_effort(
+                commands_sent = shutdown_psu_all_channels_best_effort(
                     psu, psu_lock, self.channel_results, owner=self.owner
                 )
                 self.success = True  # do not gate application exit on VISA writes or session retirement
+                # Application close intentionally sends OFF writes only.
                 self.verified_off = False
                 failed_channels = [
                     f"CH{ch} ({result.get('detail', 'OFF command failed or was not sent')})"
                     for ch, result in self.channel_results.items()
                     if not result.get("write_succeeded", False)
                 ]
-                self.shutdown_state = "off_commands_attempted_unverified" if all_attempted else "off_commands_partially_unavailable_unverified"
+                self.shutdown_state = "off_commands_sent" if commands_sent else "off_command_write_failed"
                 self.diagnostic = (
-                    "CH1/CH2/CH3 OFF commands were attempted; physical output state was not verified."
-                    if not failed_channels else
-                    "PSU OFF command errors: " + "; ".join(failed_channels)
-                    + ". Physical output state is unknown; application will close."
+                    "Channel-specific CH1/CH2/CH3 OFF commands sent; output state was not queried."
+                    if commands_sent else
+                    "PSU OFF command writes failed for " + "; ".join(failed_channels)
+                    + ". Output state was not queried; application will close."
                 )
                 if self.owner is not None:
                     self.owner._psu_shutdown_unverified = True
@@ -675,8 +803,12 @@ class PSUShutdownThread(QThread):
                 crash_event(
                     "PSU_EXIT_OFF_COMMANDS_FINISHED", screen=self.active_screen,
                     resource_key="psu", owner=self.owner,
-                    all_attempted=all_attempted, channel_results=self.channel_results,
-                    verified_off=False, diagnostic=self.diagnostic,
+                    all_attempted=all(
+                        result.get("command_attempted", False)
+                        for result in self.channel_results.values()
+                    ), channel_results=self.channel_results,
+                    commands_sent=commands_sent, verified_off=False,
+                    verification_performed=False, diagnostic=self.diagnostic,
                 )
                 print(f"[PSU] Application exit: {self.diagnostic}")
                 # Do not call VISA close synchronously here: a driver close
@@ -895,13 +1027,21 @@ class PSUShutdownThread(QThread):
                 if registry is not None:
                     published = registry.get("psu")
                     owner_generation = getattr(owner, "psu_session_generation", None)
-                    if (not published.connected or published.handle is not current
-                            or (owner_generation is not None
-                                and owner_generation != published.generation)):
+                    # ConnectionWorker's handle counter is local to that
+                    # worker. InstrumentRegistry generations also advance on
+                    # monitor republication/metadata refresh, so comparing
+                    # these counters rejects a live shared handle after a few
+                    # navigation/recovery cycles. Connected + object identity
+                    # is the authoritative ownership check here.
+                    if not published.connected or published.handle is not current:
                         crash_event(
                             "PSU_SHUTDOWN_OWNER_REGISTRY_MISMATCH",
                             screen=self.active_screen, registry=registry, owner=owner,
                             operation="resolve_connection_worker_psu_session",
+                            mismatch_reason=(
+                                "registry disconnected" if not published.connected
+                                else "registry handle differs from ConnectionWorker handle"
+                            ),
                             owner_handle_id=hex(id(current)),
                             owner_generation=owner_generation,
                             registry_generation=published.generation,
@@ -1220,11 +1360,19 @@ class HALApplication(QApplication):
                 self._application_exit_requested = True
                 self._begin_application_shutdown()
             return True
-        if (event.type() == QEvent.Close and watched is self.current_screen
+        navigation_screens = self.__dict__.get("_navigation_screens", ())
+        try:
+            is_registered_screen = watched in navigation_screens
+        except (RuntimeError, TypeError):
+            is_registered_screen = False
+        if (event.type() == QEvent.Close
+                and (watched is self.current_screen or is_registered_screen)
                 and event.spontaneous()):
             # A window-manager close is an application-exit request. Calls to
             # close() made by navigation and screen cleanup are programmatic
-            # and must remain local to that screen.
+            # and must remain local to that screen. Registered top-level
+            # windows include the Equipment Self Test's separate Reports
+            # window; closing that window must still run application cleanup.
             if self._psu_shutdown_done:
                 return False
             event.ignore()
@@ -1261,12 +1409,7 @@ class HALApplication(QApplication):
                     screen=_diagnostic_attr(self, "current_screen"),
                     registry=_diagnostic_attr(self, "instrument_registry"),
                     owner=_diagnostic_psu_owner(self, _diagnostic_attr(self, "current_screen")),
-                    result=(
-                        "completed_unverified"
-                        if success and not getattr(thread, "verified_off", False)
-                        and self.__dict__.get("_shutdown_action") != "disconnect"
-                        else "success" if success else "failed"
-                    ),
+                    result="success" if success else "failed",
                     verified_off=getattr(thread, "verified_off", None))
         if self.__dict__.get("_shutdown_action", "exit") == "disconnect":
             self._finish_psu_shutdown_request(success, diagnostic, already_disconnected)
@@ -1560,7 +1703,9 @@ class HALApplication(QApplication):
         )
         self._test_selection_screen.device_monitor = self._active_monitor
         self._test_selection_screen.instrument_registry = self.__dict__.get("instrument_registry")
-
+        # DeviceMonitor is started only on Equipment Self Test entry. The
+        # ConnectionWorker publishes its connected sessions directly to the
+        # shared registry, so opening Test Selection never starts listeners.
         return HALApplication._navigate_screen(self, source, self._test_selection_screen)
 
     # ── Full test ─────────────────────────────────────────────────────────────
@@ -1603,6 +1748,12 @@ class HALApplication(QApplication):
         if self.__dict__.get("_disconnect_return_pending", False):
             return False
         source = source_screen if source_screen is not None else getattr(self, "current_screen", None)
+        if getattr(source, "_startup_precheck_failure_return", False):
+            # Single/Full Test do not run DeviceMonitor listeners. Their own
+            # cleanup is complete before this signal, so return immediately.
+            source._startup_precheck_failure_return = False
+            HALApplication._finish_precheck_failure_return(self, source)
+            return
         monitor = self._active_monitor
         if monitor is not None:
             # Do not expose a new ConnectionWorker while old reconnect/removal
@@ -1624,6 +1775,13 @@ class HALApplication(QApplication):
             HALApplication._on_disconnect_monitor_stopped(self, monitor, True, "")
             return
         HALApplication._finish_disconnect_return(self, source)
+
+    def _finish_precheck_failure_return(self, source):
+        self.show_connection(self.logged_in_name, self.logged_in_emp_id, source_screen=source)
+        connection = getattr(self, "_connection_screen", None)
+        clear_logs = getattr(connection, "clear_connection_logs", None)
+        if callable(clear_logs):
+            clear_logs()
 
     def _on_disconnect_monitor_stopped(self, monitor, success, diagnostic):
         if monitor is not self._active_monitor or not getattr(self, "_disconnect_return_pending", False):

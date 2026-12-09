@@ -30,6 +30,135 @@ class NavigationArchitectureTests(unittest.TestCase):
         self.addCleanup(self.qt_app.processEvents)
         return window
 
+    def test_test_selection_does_not_create_or_start_device_monitor(self):
+        from devices.instrument_registry import InstrumentRegistry
+
+        selection = self._window()
+        registry = InstrumentRegistry()
+        worker = SimpleNamespace()
+        app = SimpleNamespace(
+            _application_exit_requested=False,
+            current_screen=selection,
+            _test_selection_screen=selection,
+            _connection_screen=SimpleNamespace(worker=worker),
+            _active_monitor=None,
+            _navigation_in_progress=False,
+            _navigation_screens=weakref.WeakSet((selection,)),
+            instrument_registry=registry,
+        )
+
+        with patch.object(main3.HALApplication, "_navigate_screen", return_value=True):
+            self.assertTrue(main3.HALApplication.show_test_selection(app, selection))
+
+        self.assertIsNone(selection.device_monitor)
+        self.assertIs(selection.instrument_registry, registry)
+
+    def test_test_selection_reuses_running_monitor_without_restarting_listeners(self):
+        from devices.instrument_registry import InstrumentRegistry
+
+        selection = self._window()
+        registry = InstrumentRegistry()
+        worker = SimpleNamespace()
+        monitor = SimpleNamespace(
+            registry=registry, _monitoring_active=True,
+            start_all=MagicMock(return_value=True),
+        )
+        app = SimpleNamespace(
+            _application_exit_requested=False,
+            current_screen=selection,
+            _test_selection_screen=selection,
+            _connection_screen=SimpleNamespace(worker=worker),
+            _active_monitor=monitor,
+            _navigation_in_progress=False,
+            _navigation_screens=weakref.WeakSet((selection,)),
+            instrument_registry=registry,
+        )
+
+        with patch.object(main3.HALApplication, "_navigate_screen", return_value=True):
+            self.assertTrue(main3.HALApplication.show_test_selection(app, selection))
+
+        monitor.start_all.assert_not_called()
+
+    def test_precheck_return_does_not_wait_for_or_stop_device_monitor(self):
+        from devices.instrument_registry import InstrumentRegistry
+
+        class Signal:
+            def connect(self, callback, *_args):
+                self.callback = callback
+            def disconnect(self, callback):
+                if getattr(self, "callback", None) is callback:
+                    self.callback = None
+
+        registry = InstrumentRegistry()
+        handle = object()
+        registry.publish("dmm", handle, resource_name="DMM")
+        worker = SimpleNamespace(dmm_connection=handle)
+        monitor = SimpleNamespace(
+            registry=registry,
+            _worker=worker,
+            shutdown_completed=Signal(),
+            shutdown_pending=False,
+            stop_all=MagicMock(),
+        )
+        source = SimpleNamespace(_startup_precheck_failure_return=True)
+        connection = SimpleNamespace(clear_connection_logs=MagicMock())
+        app = SimpleNamespace(
+            _application_exit_requested=False,
+            _disconnect_return_pending=False,
+            _active_monitor=monitor,
+            _precheck_return_pending=False,
+            logged_in_name="operator",
+            logged_in_emp_id="123",
+            _connection_screen=connection,
+            show_connection=MagicMock(),
+        )
+
+        main3.HALApplication.on_disconnect_return(app, source)
+
+        monitor.stop_all.assert_not_called()
+        app.show_connection.assert_called_once_with("operator", "123", source_screen=source)
+        connection.clear_connection_logs.assert_called_once_with()
+        self.assertIs(registry.get("dmm").handle, handle)
+        self.assertIs(worker.dmm_connection, handle)
+        self.assertFalse(source._startup_precheck_failure_return)
+
+    def test_precheck_return_works_when_no_device_monitor_exists(self):
+        source = SimpleNamespace(_startup_precheck_failure_return=True)
+        connection = SimpleNamespace(
+            clear_connection_logs=MagicMock(),
+        )
+        app = SimpleNamespace(
+            _application_exit_requested=False,
+            _disconnect_return_pending=False,
+            _active_monitor=None,
+            logged_in_name="operator",
+            logged_in_emp_id="123",
+            _connection_screen=None,
+            show_connection=MagicMock(),
+        )
+        app.show_connection.side_effect = lambda *_args, **_kwargs: setattr(
+            app, "_connection_screen", connection,
+        )
+        main3.HALApplication.on_disconnect_return(app, source)
+
+        app.show_connection.assert_called_once_with("operator", "123", source_screen=source)
+        connection.clear_connection_logs.assert_called_once_with()
+
+    def test_single_and_full_dmm_binding_uses_registry_without_monitor(self):
+        from screens.single_test_interface import SingleTestScreen
+        from screens.full_test_screen import FullTestScreen
+        from devices.instrument_registry import InstrumentRegistry
+
+        registry = InstrumentRegistry()
+        for screen_type in (SingleTestScreen, FullTestScreen):
+            screen = SimpleNamespace(instrument_registry=registry)
+            with self.subTest(screen=screen_type.__name__), \
+                    patch("core.dmm_reader.bind_instrument_registry") as bind, \
+                    patch("PyQt5.QtWidgets.QApplication.instance", side_effect=AssertionError(
+                        "test screen must not inspect or require DeviceMonitor")):
+                screen_type._bind_dmm_session_owner(screen)
+                bind.assert_called_once_with(registry)
+
     def test_application_transition_hides_exact_source_and_all_stale_windows(self):
         full_test = self._window()
         stale_single = self._window()

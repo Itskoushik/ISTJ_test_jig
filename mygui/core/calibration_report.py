@@ -61,13 +61,13 @@ def _fmt(d: date) -> str:
     return d.strftime("%d-%m-%Y")
 
 
-def _fingerprint(calibration_data: dict) -> dict:
+def _fingerprint(calibration_data: dict, template_path=None) -> dict:
     """
     Build a stable, comparable snapshot of the data that ends up in the
     report. Two calls with identical calibration_data produce identical
     fingerprints, regardless of dict ordering.
     """
-    return {
+    fingerprint = {
         device: {
             "last": _fmt(data["last"]),
             "due": _fmt(data["due"]),
@@ -75,6 +75,9 @@ def _fingerprint(calibration_data: dict) -> dict:
         for device, data in sorted(calibration_data.items())
         if device in DEVICE_CELL_MAP and device not in NA_DEVICES
     }
+    if template_path is not None:
+        fingerprint["__template__"] = Path(template_path).name.casefold()
+    return fingerprint
 
 
 def _existing_cb_numbers() -> list:
@@ -129,11 +132,7 @@ def populate_calibration_report(calibration_data: dict, template_path=None) -> s
     numbered reports). Otherwise create the next calibration_summary_CB##
     and write every known device's Last/Due date into it.
     """
-    fingerprint = _fingerprint(calibration_data)
-    # Include the template identity so reports made for different racks are
-    # never incorrectly reused when their calibration dates happen to match.
-    if template_path is not None:
-        fingerprint["__template__"] = Path(template_path).name
+    fingerprint = _fingerprint(calibration_data, template_path)
 
     existing = _find_matching_report(fingerprint)
     if existing:

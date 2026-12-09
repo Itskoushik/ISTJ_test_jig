@@ -1017,6 +1017,87 @@ def ensure_dmm_connected(screen):
     return _recover_dmm(screen, context="test start")
 
 
+def validate_dmm_for_startup(screen=None):
+    """Read-only DMM readiness probe for Single/Full Test prechecks.
+
+    When an application registry is available it is authoritative. A failed
+    probe leaves the registry, owner reference, and handle untouched; device
+    discovery/recovery remains the Connection Screen's responsibility.
+    """
+    global _dmm
+    registry = getattr(screen, "instrument_registry", None) if screen is not None else None
+    if registry is not None:
+        try:
+            session = registry.get("dmm")
+        except Exception:
+            return False
+        handle = session.handle if session.connected else None
+        if handle is None:
+            return False
+        identity = ""
+        previous_timeout = None
+        timeout_read = False
+        with _dmm_lock:
+            try:
+                previous_timeout = handle.timeout
+                timeout_read = True
+            except Exception:
+                pass
+            try:
+                if timeout_read:
+                    try:
+                        if previous_timeout is None or float(previous_timeout) > 2000:
+                            handle.timeout = 2000
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+                identity = str(handle.query("*IDN?")).strip()
+            except Exception as exc:
+                print(f"[DMM] Startup readiness probe failed: {type(exc).__name__}: {exc}")
+                return False
+            finally:
+                if timeout_read:
+                    try:
+                        handle.timeout = previous_timeout
+                    except Exception:
+                        pass
+            if not _matches_expected_dmm(identity, session.identity):
+                print("[DMM] Startup readiness probe failed: registry session identity mismatch")
+                return False
+            _dmm = handle
+            if session.resource_manager is not None:
+                globals()["_rm"] = session.resource_manager
+        owner = getattr(screen, "psu_owner", None)
+        if owner is not None:
+            try:
+                owner.dmm_connection = handle
+            except Exception:
+                pass
+        print(f"[DMM] Registry session validated for test startup: {identity}")
+        return True
+
+    # Compatibility for non-application callers without a registry.
+    with _dmm_lock:
+        handle = _dmm
+        if _run_all_session_provider is not None:
+            try:
+                session = _run_all_session_provider()
+                if session.connected and session.handle is not None:
+                    handle = session.handle
+            except Exception:
+                pass
+        if handle is None:
+            return False
+        try:
+            identity = str(handle.query("*IDN?")).strip()
+        except Exception as exc:
+            print(f"[DMM] Startup readiness probe failed: {type(exc).__name__}: {exc}")
+            return False
+        if not _matches_expected_dmm(identity, None):
+            return False
+        _dmm = handle
+        return True
+
+
 def reset_dmm():
     """Call this if you want to force a fresh DMM connection."""
     _close_dmm_handle()

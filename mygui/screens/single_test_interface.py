@@ -27,6 +27,7 @@ from core.worker_coordination import wait_for_worker, acquire_reconnect_lock
 from core.navigation import is_live_widget, navigate_screen
 from core.ui_icons import load_ui_icon, set_labeled_button_icon
 from core.crash_diagnostics import event as crash_event, begin_test_run, end_test_run, track_worker
+from core.startup_failure_cleanup import show_startup_failure_dialog
 
 
 def _worker_diagnostic(screen, message: str):
@@ -495,8 +496,8 @@ class ExitFinalizeThread(QThread):
                         self.screen.psu_inst.close()
                     self.screen.psu_inst = None
                 if getattr(self.screen, "osc_conn", None):
-                    self.screen.osc_conn.close_instrument_only()
-                    self.screen.osc_conn = None
+                    from devices.oscilloscope_connection import release_test_oscilloscope
+                    release_test_oscilloscope(self.screen)
                 # The ResourceManager is shared process-wide; release this
                 # screen's reference without closing the manager itself.
                 self.screen.rm = None
@@ -1830,15 +1831,13 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
                 )
             else:
                 ok = STM32RelayController.sync()
-                result = ("SYNC_CONFIRMED" if ok else
-                          "ALREADY_SYNCED" if getattr(STM32RelayController, "_last_sync_rx_empty", False)
-                          else "CONTROLLER_UNAVAILABLE")
+                result = "SYNC_CONFIRMED" if ok else "CONTROLLER_UNAVAILABLE"
         except Exception as exc:
             _worker_diagnostic(self, f"ISTJ sync failed: {type(exc).__name__}: {exc}")
             return "ABORTED" if self.abort_event.is_set() else "CONTROLLER_UNAVAILABLE"
         if self.abort_event.is_set():
             return "ABORTED"
-        return result if result in ("SYNC_CONFIRMED", "ALREADY_SYNCED") else "CONTROLLER_UNAVAILABLE"
+        return result if result == "SYNC_CONFIRMED" else "CONTROLLER_UNAVAILABLE"
 
     def _enable_ch3_and_sync_istj(self):
         if self.abort_event.is_set():
@@ -1848,12 +1847,15 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
                 if self.abort_event.is_set():
                     raise RuntimeError("Abort requested")
                 state = str(inst.query(":OUTP? CH3")).strip().upper()
+                if state not in ("1", "ON", "0", "OFF"):
+                    raise RuntimeError(f"Invalid CH3 state: {state!r}")
+                if state in ("0", "OFF"):
+                    inst.write("SOUR3:VOLT 5.0")
+                    inst.write("SOUR3:CURR 1.0")
+                inst.write("SOUR3:CURR:PROT 1.2")
+                inst.write("SOUR3:CURR:PROT:STAT ON")
                 if state in ("1", "ON"):
                     return
-                if state not in ("0", "OFF"):
-                    raise RuntimeError(f"Invalid CH3 state: {state!r}")
-                inst.write("SOUR3:VOLT 5.0")
-                inst.write("SOUR3:CURR 1.0")
                 inst.write("SOUR3:CURR:PROT:CLE")
                 inst.write(":OUTP CH3,ON")
                 if self.abort_event.is_set():
@@ -1868,7 +1870,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
         return self._sync_istj_once()
 
     def _recover_istj_sync_before_popup(self, initial_status):
-        good = ("SYNC_CONFIRMED", "ALREADY_SYNCED")
+        good = ("SYNC_CONFIRMED",)
         status = initial_status
         if status in good or status == "ABORTED":
             return status
@@ -1903,7 +1905,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
                 status = self._recover_istj_sync_before_popup(status)
             if self.abort_event.is_set() or status == "ABORTED":
                 return "abort"
-            if status not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+            if status != "SYNC_CONFIRMED":
                 return "prompt"
             self._relay_recovery_resume_pending = True
             return "retry"
@@ -1920,7 +1922,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
             status = self._recover_istj_sync_before_popup(status)
         if self.abort_event.is_set() or status == "ABORTED":
             return "abort"
-        if status not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+        if status != "SYNC_CONFIRMED":
             return "prompt"
         return self._complete_relay_snapshot_recovery(relay_name, status)
 
@@ -1928,7 +1930,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
         if self.abort_event.is_set():
             return "abort"
         status = self._sync_istj_once(recover_connection=True)
-        if status not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+        if status != "SYNC_CONFIRMED":
             return "abort" if self.abort_event.is_set() else "failed"
         if self._relay_recovery_snapshot_required:
             return self._complete_relay_snapshot_recovery(relay_name, status)
@@ -1936,7 +1938,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
         return "retry"
 
     def _complete_relay_snapshot_recovery(self, relay_name, readiness, started=None):
-        if self.abort_event.is_set() or readiness not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+        if self.abort_event.is_set() or readiness != "SYNC_CONFIRMED":
             return "abort" if self.abort_event.is_set() else "prompt"
         if not self._restore_relays_after_confirmed_sync(readiness):
             return "prompt"
@@ -1954,7 +1956,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
         return "retry"
 
     def _restore_relays_after_confirmed_sync(self, readiness):
-        if self.abort_event.is_set() or readiness not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+        if self.abort_event.is_set() or readiness != "SYNC_CONFIRMED":
             return False
         for attempt in range(3):
             if self.abort_event.is_set():
@@ -2015,6 +2017,8 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
                 ch1_log("CH1 ON command started")
                 inst.write("SOUR1:VOLT 28.0")
                 inst.write("SOUR1:CURR 2.6")
+                inst.write("SOUR1:CURR:PROT 2.8")
+                inst.write("SOUR1:CURR:PROT:STAT ON")
                 inst.write("SOUR1:CURR:PROT:CLE")
                 inst.write(":OUTP CH1,ON")
                 ch1_log("CH1 ON command completed")
@@ -2133,7 +2137,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
                     self._ch1_output_enabled = False
                     readiness = self._enable_ch3_and_sync_istj()
                     readiness = self._recover_istj_sync_before_popup(readiness)
-                    if readiness not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+                    if readiness != "SYNC_CONFIRMED":
                         if self.abort_event.is_set():
                             return
                         continue
@@ -2521,6 +2525,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
                     verify_output=verify_output,
                     on_session=lambda inst: setattr(self, "psu_inst", inst),
                     diagnostic=print,
+                    disable_ocp=True,
                 )
                 results = {
                     channel: bool(outcome.get("success", outcome.get("verified_off")))
@@ -2973,6 +2978,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
                         rich_html=False, image_size=420):
         if getattr(self, "_disconnect_in_progress", False) or self.abort_event.is_set():
             return
+        self._last_operator_popup_closed = False
 
         def _callback(result, popup):
             try:
@@ -2987,6 +2993,14 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
 
             self.last_test_result = res
             self.last_operator_response = operator
+
+            if operator == "CLOSE":
+                self._last_operator_popup_closed = True
+                self.last_test_result = "FAIL"
+                self.last_operator_response = "NO"
+                self.log_signal.emit("Operator clicked Close", True)
+                self.operator_event.set()
+                return
 
             if buttons == "yes_no":
                 if result == QDialog.Accepted:
@@ -3496,12 +3510,8 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
             pass
         self.psu_inst = getattr(self.psu_owner, "psu_inst", None)
 
-        try:
-            if getattr(self, "osc_conn", None):
-                self.osc_conn.close_instrument_only()
-        except Exception:
-            pass
-        self.osc_conn = None
+        from devices.oscilloscope_connection import release_test_oscilloscope
+        release_test_oscilloscope(self)
 
         # never rm.close(): pyvisa's ResourceManager is process-wide and this would
         # kill the PSU/DMM/scope sessions owned by the connection screen's worker
@@ -3540,20 +3550,11 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
             _navigate_back_after_terminal_abort(self)
             return
         if self.test_running:
-            answer = QMessageBox.question(
+            QMessageBox.warning(
                 self, "Test Running",
-                "A test is currently running. Going back will abort the test. Do you want to continue?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                "A test is currently running. Complete or abort the test to close the application.",
+                QMessageBox.Ok,
             )
-            if answer != QMessageBox.Yes:
-                return
-            self._back_abort_confirmation_accepted = True
-            try:
-                self.abort_test()
-            finally:
-                self._back_abort_confirmation_accepted = False
-            if self.abort_event.is_set():
-                _navigate_back_after_terminal_abort(self)
             return
         self._begin_pending_exit("back")
         
@@ -3647,9 +3648,17 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
         """Discover/reuse instruments and validate relay readiness off-GUI."""
         from core import dmm_reader
         from devices.oscilloscope_connection import OscilloscopeConnection
-        from core.oscilloscope_helper import _get_active_non_osc_resources
         previous_diagnostic_mode = getattr(self, "_hardware_startup_diagnostics", False)
         self._hardware_startup_diagnostics = True
+        readiness_results = {}
+        stage_devices = {
+            "APx session validation": "APx",
+            "PSU discovery": "PSU",
+            "PSU setup writes": "PSU",
+            "DMM session validation": "DMM",
+            "Oscilloscope close/discovery": "Oscilloscope",
+            "STM32 synchronization/readiness": "ISTJ Controller",
+        }
         def timed(stage, operation):
             if self.abort_event.is_set():
                 raise RuntimeError("Startup preparation cancelled before " + stage)
@@ -3660,7 +3669,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
                 if self.abort_event.is_set():
                     raise RuntimeError("Startup preparation cancelled after " + stage)
                 if stage == "STM32 synchronization/readiness":
-                    ok = result in ("SYNC_CONFIRMED", "ALREADY_SYNCED")
+                    ok = result == "SYNC_CONFIRMED"
                 else:
                     ok = result is not False and result is not None
                 detail = f" detail={result}" if isinstance(result, str) else ("" if ok else f" result={result!r}")
@@ -3672,9 +3681,10 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
                     f"error={type(exc).__name__}: {exc}"
                 )
                 device = {
+                    "APx session validation": "APx",
                     "PSU discovery": "PSU",
                     "PSU setup writes": "PSU",
-                    "DMM discovery/recovery": "DMM",
+                    "DMM session validation": "DMM",
                     "Oscilloscope close/discovery": "Oscilloscope",
                     "STM32 synchronization/readiness": "ISTJ Controller",
                 }.get(stage)
@@ -3688,9 +3698,10 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
                 f"result={'OK' if ok else 'FAIL'}{detail}"
             )
             device = {
+                "APx session validation": "APx",
                 "PSU discovery": "PSU",
                 "PSU setup writes": "PSU",
-                "DMM discovery/recovery": "DMM",
+                "DMM session validation": "DMM",
                 "Oscilloscope close/discovery": "Oscilloscope",
                 "STM32 synchronization/readiness": "ISTJ Controller",
             }.get(stage)
@@ -3698,8 +3709,24 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
                 self._emit_startup_hardware_status(device, ok)
             return result
 
+        def attempt(stage, operation):
+            try:
+                result = timed(stage, operation)
+                if stage == "STM32 synchronization/readiness":
+                    ok = result == "SYNC_CONFIRMED"
+                else:
+                    ok = result is not False and result is not None
+                readiness_results[stage_devices[stage]] = bool(ok)
+                return result
+            except Exception as exc:
+                if self.abort_event.is_set():
+                    raise
+                readiness_results[stage_devices[stage]] = False
+                print(f"[STARTUP] {stage} failed: {type(exc).__name__}: {exc}")
+                return False
+
         try:
-            getattr(self, "_startup_hardware_status", {}).pop("ISTJ Controller", None)
+            self._startup_hardware_status = {}
             if self.abort_event.is_set():
                 return False, "Startup preparation cancelled."
             if self.abort_event.is_set():
@@ -3715,105 +3742,91 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
             self.voltage_value = self.current_value = 0.0
             self.voltage_label_refresh_signal.emit()
 
+            from devices.apx_analyzer import validate_registered_apx_session
+            apx_ok = attempt(
+                "APx session validation",
+                lambda: validate_registered_apx_session(
+                    getattr(self, "instrument_registry", None)
+                )[0],
+            )
+
             def discover_psu():
+                from psu.psu_transactions import validate_or_recover_psu_session
                 owner = getattr(self, "psu_owner", None)
                 if owner is not None:
                     # Test screens borrow the connection screen's live VISA
-                    # session. Never open a competing session if that owner
-                    # cannot provide a verified handle.
-                    self.psu_inst = getattr(owner, "psu_inst", None)
-                    if self.psu_inst is None:
+                    # session. If a transport error follows a USB bus reset,
+                    # validate a targeted replacement before declaring PSU
+                    # unavailable; retain the original handle until then.
+                    handle = getattr(owner, "psu_inst", None)
+                    if handle is None:
                         return False
-                    with self.psu_lock:
-                        identity = self.psu_inst.query("*IDN?").strip()
-                    return self.psu_inst if "RIGOL" in identity.upper() and "DP8" in identity.upper() else False
+                    manager = getattr(owner, "resource_managers", {}).get("psu") or self.rm
+                    self.psu_inst = validate_or_recover_psu_session(
+                        owner, self.psu_lock, handle, resource_manager=manager,
+                    )
+                    return self.psu_inst
                 if self.psu_inst:
-                    try:
-                        with self.psu_lock:
-                            identity = self.psu_inst.query("*IDN?").strip()
-                        if "RIGOL" in identity.upper() and "DP8" in identity.upper():
-                            return self.psu_inst
-                    except Exception:
-                        identity = ""
-                    # A responsive but wrong/empty identity is just as unsafe
-                    # to reuse as a stale transport handle. Release it before
-                    # discovery so VISA cannot hand back a duplicate session.
-                    try:
-                        with self.psu_lock:
-                            self.psu_inst.close()
-                    except Exception:
-                        pass
-                    self.psu_inst = None
-                if self.abort_event.is_set():
-                    return False
-                import pyvisa as _pyvisa
-                if self.rm is None:
-                    self.rm = _pyvisa.ResourceManager()
-                self.psu_inst = self.find_psu()
-                return self.psu_inst
+                    self.psu_inst = validate_or_recover_psu_session(
+                        None, self.psu_lock, self.psu_inst,
+                        resource_manager=self.rm,
+                    )
+                    return self.psu_inst
+                # Prechecks validate the shared connection; discovery belongs
+                # to Connection Screen so failures never create competing VISA sessions.
+                return False
 
-            psu = timed("PSU discovery", discover_psu)
+            psu = attempt("PSU discovery", discover_psu)
 
             timed(
                 "DMM reset (conditional)",
-                lambda: "skipped; preserve existing handle and validate before rediscovery",
+                lambda: "skipped; preserve the shared DMM handle",
             )
-            dmm_ok = timed("DMM discovery/recovery", lambda: dmm_reader.ensure_dmm_connected(self))
-            if not dmm_ok:
-                return False, "DMM connection/recovery did not establish a ready instrument."
+            dmm_ok = attempt(
+                "DMM session validation",
+                lambda: dmm_reader.validate_dmm_for_startup(self),
+            )
 
             def connect_scope():
-                old = getattr(self, "osc_conn", None)
-                if old is not None and getattr(old, "instrument", None) is not None:
-                    try:
-                        from devices.oscilloscope_connection import OSC_IO_LOCK
-                        with OSC_IO_LOCK:
-                            identity = old.instrument.query("*IDN?").strip()
-                        if (identity and "TEKTRONIX" in identity.upper()
-                                and old._is_oscilloscope(identity)):
-                            return old
-                    except Exception:
-                        pass
-                    if self.abort_event.is_set():
-                        return False
-                    old.close_instrument_only()
-                if self.abort_event.is_set():
-                    return False
-                scope = OscilloscopeConnection()
-                scope.claimed_visa_resources = _get_active_non_osc_resources(self)
-                self.osc_conn = scope
-                if scope.discover_and_connect():
-                    return scope
-                return False
+                from devices.oscilloscope_connection import validate_oscilloscope_for_startup
+                return self.osc_conn if validate_oscilloscope_for_startup(self) else False
 
-            scope = timed("Oscilloscope close/discovery", connect_scope)
+            scope = attempt("Oscilloscope close/discovery", connect_scope)
 
             def configure_psu():
                 if self.abort_event.is_set():
                     return False
-                run_screen_psu_command(self, "*CLS")
+                inst = getattr(getattr(self, "psu_owner", None), "psu_inst", None) or self.psu_inst
+                if inst is None:
+                    return False
+                def command(value):
+                    with self.psu_lock:
+                        return str(inst.query(value)).strip() if "?" in value else inst.write(value)
+                command("*CLS")
                 time.sleep(0.2)
-                run_screen_psu_command(self, "SYST:REM")
+                command("SYST:REM")
                 time.sleep(0.2)
-                run_screen_psu_command(self, "*CLS")
+                command("*CLS")
                 time.sleep(0.2)
-                ch3_state = str(run_screen_psu_command(self, "OUTP? CH3")).strip().upper()
+                ch3_state = command("OUTP? CH3").upper()
+                command("SOUR3:CURR:PROT 1.2")
+                command("SOUR3:CURR:PROT:STAT ON")
                 if ch3_state in ("1", "ON"):
                     return True
                 if ch3_state not in ("0", "OFF"):
                     raise RuntimeError(f"CH3 output state is unknown: {ch3_state!r}")
                 time.sleep(0.05)
-                run_screen_psu_command(self, "SOUR3:VOLT 5.0")
-                run_screen_psu_command(self, "SOUR3:CURR 1.0")
-                run_screen_psu_command(self, "OUTP CH3,ON")
+                command("SOUR3:VOLT 5.0")
+                command("SOUR3:CURR 1.0")
+                command("OUTP CH3,ON")
+                confirmed = command("OUTP? CH3").upper()
+                if confirmed not in ("1", "ON"):
+                    raise RuntimeError(f"CH3 readiness verification failed: {confirmed!r}")
                 return True
 
-            psu_setup = timed(
-                "PSU setup writes",
-                configure_psu,
+            psu_setup = (
+                attempt("PSU setup writes", configure_psu) if psu else False
             )
-            if not psu_setup:
-                return False, "PSU CH3 ON could not be verified."
 
             def synchronize_istj():
                 try:
@@ -3825,12 +3838,15 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
                     STM32RelayController._last_sync_error = "ISTJ synchronization failed."
                     return "CONTROLLER_UNAVAILABLE"
 
-            sync_status = timed(
-                "STM32 synchronization/readiness",
-                synchronize_istj,
+            sync_status = (
+                attempt("STM32 synchronization/readiness", synchronize_istj)
+                if psu_setup else None
             )
-            if sync_status not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
-                return False, "Microcontroller connection failed. Test was not started."
+            failed_devices = [
+                device for device, connected in readiness_results.items() if not connected
+            ]
+            if failed_devices:
+                return False, "Startup readiness failed for: " + ", ".join(failed_devices) + "."
             if self.abort_event.is_set():
                 return False, "Startup preparation cancelled before initialization."
             return True, ""
@@ -3871,17 +3887,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
         if registry is None:
             return
         from core import dmm_reader
-        app = QApplication.instance()
-        monitor = getattr(app, "_active_monitor", None) if app is not None else None
-        publisher = None
-        listener_state = None
-        if monitor is not None and getattr(monitor, "registry", None) is registry:
-            publisher = monitor.publish_run_all_dmm_session
-            listener_state = monitor.dmm_listener_diagnostics
-        dmm_reader.bind_instrument_registry(
-            registry, session_publisher=publisher,
-            listener_state_provider=listener_state,
-        )
+        dmm_reader.bind_instrument_registry(registry)
 
     def start_test(self):
         """
@@ -4062,6 +4068,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
         self.abort_btn.setEnabled(True)
         self.back_btn.setEnabled(True)
         if not ready:
+            self._startup_failure_detail = error
             crash_event("SINGLE_TEST_STARTUP_FAILED", screen=self,
                         registry=getattr(self, "instrument_registry", None), owner=getattr(self, "psu_owner", None),
                         error_type="startup_not_ready")
@@ -4074,8 +4081,7 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
             self.back_btn.setEnabled(True)
             if error:
                 print(f"[STARTUP] {error}")
-            if error != "Microcontroller connection failed. Test was not started.":
-                self.log_signal.emit("Hardware startup failed; test was not started. See terminal diagnostics.", True)
+            show_startup_failure_dialog(self)
             return
 
         # ── Rename log file to reflect mode, model, and time ──────────────
@@ -4483,13 +4489,8 @@ class SingleTestScreen(InspectionPauseMixin, QMainWindow):
         self._awaiting_reconnect_ack = False
         self._psu_ready_event.set()
         if getattr(self, "osc_conn", None):
-            try:
-                # PSU handle is still open at this point — close_instrument_only()
-                # avoids invalidating it via a shared ResourceManager session.
-                self.osc_conn.close_instrument_only()
-            except Exception:
-                pass
-            self.osc_conn = None   
+            from devices.oscilloscope_connection import release_test_oscilloscope
+            release_test_oscilloscope(self)
         # Unlock the control panel after test completion and cleanup.
         self.unlock_configuration()
         self.lock_btn.setEnabled(True)

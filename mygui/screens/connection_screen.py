@@ -194,7 +194,6 @@ class ConnectionScreen(QMainWindow):
         super().keyPressEvent(event)
 
     def start_connection(self):
-
         # Prevent multiple clicks
         if getattr(self, "connection_in_progress", False):
             return
@@ -211,6 +210,13 @@ class ConnectionScreen(QMainWindow):
         self.detailed_logger.clear()
 
         self.start_actual_connection()
+
+    def clear_connection_logs(self):
+        """Clear visible and in-memory logs when returning from failed precheck."""
+        self.log_text.clear()
+        self.logger.clear()
+        self.detailed_logger.clear()
+        self.failure_details.clear()
         
     def show_logout_popup(self):
         dlg = QDialog(self)
@@ -379,20 +385,24 @@ class ConnectionScreen(QMainWindow):
         self.worker.start()
 
     def append_log(self, message, error):
+        raw_message = str(message)
+        display_message = self._connection_failure_summary(raw_message) if error else raw_message
         if error:
             self.log_text.setTextColor(QColor("#d32f2f"))
         else:
             self.log_text.setTextColor(QColor("#1b5e20"))
         
-        self.log_text.append(message)
-        self.logger.log(message, error)
-        self.detailed_logger.log(message, error)
+        self.log_text.append(display_message)
+        self.logger.log(display_message, error)
+        # Keep vendor exception text and diagnostics available in View Logs.
+        self.detailed_logger.log(raw_message, error)
 
         # -------- CAPTURE FAILURE CONTEXT (DETAILED LOGS ONLY) --------
         if error:
-            if "Power Supply" in message:
+            upper_message = raw_message.upper()
+            if "POWER SUPPLY" in upper_message or "PSU" in upper_message:
                 self.failure_details["PSU (Power Supply)"] = {
-                    "Reason": message,
+                    "Reason": raw_message,
                     "Checks": [
                         "Verify USB/LAN cable connection",
                         "Check VISA driver installation",
@@ -401,9 +411,9 @@ class ConnectionScreen(QMainWindow):
                     ]
                 }
 
-            elif "oscilloscope" in message.lower():
+            elif "oscilloscope" in raw_message.lower():
                 self.failure_details["Oscilloscope"] = {
-                    "Reason": message,
+                    "Reason": raw_message,
                     "Checks": [
                         "Check VISA resource visibility",
                         "Ensure oscilloscope is not claimed by another process",
@@ -412,9 +422,9 @@ class ConnectionScreen(QMainWindow):
                     ]
                 }
 
-            elif "DMM" in message:
+            elif "DMM" in upper_message or "DIGITAL MULTIMETER" in upper_message:
                 self.failure_details["DMM (Digital Multimeter)"] = {
-                    "Reason": message,
+                    "Reason": raw_message,
                     "Checks": [
                         "Verify network/IP configuration",
                         "Ping device IP",
@@ -422,9 +432,9 @@ class ConnectionScreen(QMainWindow):
                     ]
                 }
 
-            elif "APX" in message:
+            elif "APX" in upper_message or "AUDIO ANALYZER" in upper_message:
                 self.failure_details["Audio Analyzer"] = {
-                    "Reason": message,
+                    "Reason": raw_message,
                     "Checks": [
                         "Verify APx software running",
                         "Check Ethernet connection",
@@ -432,9 +442,9 @@ class ConnectionScreen(QMainWindow):
                     ]
                 }
 
-            elif "Microcontroller" in message or "STM32" in message:
+            elif any(token in raw_message.upper() for token in ("MICROCONTROLLER", "STM32", "ISTJ")):
                 self.failure_details["Microcontroller"] = {
-                    "Reason": message,
+                    "Reason": raw_message,
                     "Checks": [
                         "Verify COM port availability",
                         "Check baud rate (115200)",
@@ -445,6 +455,24 @@ class ConnectionScreen(QMainWindow):
 
 
         self.log_text.setTextColor(QColor("#333"))
+
+    @staticmethod
+    def _connection_failure_summary(message):
+        """Hide low-level exception details from the main connection log."""
+        lowered = message.lower()
+        if lowered.startswith("connection phase blocked"):
+            return message
+        if "apx" in lowered or "audio analyzer" in lowered:
+            return "Couldn't connect to the Audio Analyzer (APx)."
+        if "oscilloscope" in lowered:
+            return "Couldn't connect to the Oscilloscope."
+        if "dmm" in lowered or "digital multimeter" in lowered:
+            return "Couldn't connect to the DMM (Digital Multimeter)."
+        if "microcontroller" in lowered or "istj" in lowered or "stm32" in lowered:
+            return "Couldn't connect to the Microcontroller (ISTJ)."
+        if "power supply" in lowered or "psu" in lowered:
+            return "Couldn't connect to the Power Supply."
+        return message
     
     def on_connection_complete(self, success):
         self.connection_in_progress = False

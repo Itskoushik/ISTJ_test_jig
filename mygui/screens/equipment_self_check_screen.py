@@ -48,12 +48,16 @@ _DEVICE_REPORT_NAME_MAP = {
 class _EquipmentLeaveCleanupThread(QThread):
     """Quiesce refresh, test workers, and Device Monitor listeners off the GUI thread."""
     completed = pyqtSignal(bool, str, object)
-    def __init__(self, refresh_thread, monitor, active_dialogs, started_at, parent=None):
+    def __init__(self, refresh_thread, monitor, active_dialogs, started_at, parent=None,
+                 psu_owner=None, psu_lock=None, psu_handle=None):
         super().__init__(parent)
         self.refresh_thread = refresh_thread
         self.monitor = monitor
         self.active_dialogs = list(active_dialogs)
         self.started_at = started_at
+        self.psu_owner = psu_owner
+        self.psu_lock = psu_lock
+        self.psu_handle = psu_handle
     def _stage(self, name):
         elapsed = (_time.perf_counter() - self.started_at) * 1000.0
         print(f"[NAV] {name}; elapsed_ms={elapsed:.1f}")
@@ -75,13 +79,27 @@ class _EquipmentLeaveCleanupThread(QThread):
                     raise TimeoutError("Self Test relay cleanup did not finish within 30 seconds")
             monitor = self.monitor
             if monitor is not None:
-                stop_slot = (
-                    "_stop_presence_monitoring_on_owner"
-                    if hasattr(monitor, "_stop_presence_monitoring_on_owner")
-                    else "_stop_reconnect_timer_on_owner"
-                )
-                if not monitor._invoke_timer_owner(stop_slot):
-                    raise RuntimeError("Device Monitor polling did not stop")
+                pause_monitor = getattr(monitor, "pause_equipment_monitoring", None)
+                if callable(pause_monitor):
+                    if not pause_monitor():
+                        raise RuntimeError("Device Monitor polling/recovery did not stop")
+                else:
+                    # Compatibility for lightweight monitor adapters used by
+                    # older callers and tests.
+                    stop_slot = (
+                        "_stop_presence_monitoring_on_owner"
+                        if hasattr(monitor, "_stop_presence_monitoring_on_owner")
+                        else "_stop_reconnect_timer_on_owner"
+                    )
+                    if not monitor._invoke_timer_owner(stop_slot):
+                        raise RuntimeError("Device Monitor polling did not stop")
+                deadline = _time.monotonic() + 5.0
+                for name, job in tuple(getattr(monitor, "_reconnect_jobs", {}).items()):
+                    remaining_ms = max(0, int((deadline - _time.monotonic()) * 1000))
+                    if job.isRunning() and not job.wait(remaining_ms):
+                        raise TimeoutError(
+                            f"Device Monitor {name} recovery did not cancel within 5 seconds"
+                        )
                 for listener in tuple(getattr(monitor, "_listeners", ())):
                     listener.stop()
                 for listener in tuple(getattr(monitor, "_listeners", ())):
@@ -98,6 +116,13 @@ class _EquipmentLeaveCleanupThread(QThread):
                             f"Device Monitor {listener.device_type} listener did not pause"
                         )
             self._stage("Device Monitor listeners quiesced")
+            if self.psu_owner is not None or self.psu_handle is not None:
+                from psu.psu_transactions import disable_all_psu_channel_ocp
+                disable_all_psu_channel_ocp(
+                    self.psu_owner, self.psu_lock, self.psu_handle,
+                    diagnostic=print,
+                )
+                self._stage("PSU OCP disabled and verified on CH1/CH2/CH3")
             self.completed.emit(True, "", self)
         except Exception as exc:
             self.completed.emit(False, f"{type(exc).__name__}: {exc}", self)
@@ -171,6 +196,8 @@ def _add_one_year(d: date) -> date:
 # Devices that have no calibration. Their card shows NA and the Last/Due
 # buttons are disabled, so no calibration date can ever be set for them.
 _NO_CALIBRATION_DEVICES = {"ISTJ CONTROLLER"}
+# Hard-coded rack choice for this installation: set to 1 or 2 as needed.
+ACTIVE_RACK = 1
 class EquipmentSelfCheckScreen(QMainWindow):
     """
     Equipment Self Check Screen - displays device connectivity and self-test status.
@@ -198,7 +225,7 @@ class EquipmentSelfCheckScreen(QMainWindow):
         # VISA handle read as "Connected" in the UI.
         self.device_status = dict(device_status)
         # Rack 1 keeps the existing DB; Rack 2 stores dates separately.
-        self.active_rack = 1
+        self.active_rack = ACTIVE_RACK
         calibration_db_path = (
             CALIBRATION_DB_PATH
             if self.active_rack == 1
@@ -1239,6 +1266,7 @@ class EquipmentSelfCheckScreen(QMainWindow):
                 "Print Calibration Report Failed",
                 f"Could not generate or print the calibration report:\n\n{e}",
             )
+
     def _create_device_card(self, device: dict) -> QFrame:
         """
         Create a professional device card with device icon, connected status, port info,
@@ -1829,9 +1857,23 @@ class EquipmentSelfCheckScreen(QMainWindow):
                 dialog._begin_cooperative_abort()
                 dialog.hide()
         self._leave_selection_screen = selection_screen
+        monitor_owner = getattr(monitor, "_worker", None) if monitor is not None else None
+        psu_handle = getattr(monitor_owner, "psu_inst", None)
+        psu_lock = getattr(monitor, "_psu_lock", None) if monitor is not None else None
+        if psu_lock is None:
+            psu_lock = getattr(monitor_owner, "psu_lock", None)
+        if psu_handle is None:
+            for dialog in dialogs:
+                worker = getattr(dialog, "_worker", None)
+                automation = getattr(worker, "psu", None)
+                psu_handle = getattr(automation, "psu_inst", None)
+                if psu_handle is not None:
+                    psu_lock = psu_lock or getattr(automation, "psu_lock", None)
+                    break
         thread = _EquipmentLeaveCleanupThread(
             refresh_thread, monitor, dialogs,
             self._nav_started_at or _time.perf_counter(), parent=self,
+            psu_owner=monitor_owner, psu_lock=psu_lock, psu_handle=psu_handle,
         )
         self._leave_cleanup_thread = thread
         track_worker(thread, label="EquipmentLeaveCleanup", screen=self,
@@ -2522,6 +2564,7 @@ class SelfTestWorker(QThread):
         self._execution_gate.set()
         self._pause_ack_event = Event()
         self.last_operator_response = None  # "YES" / "NO",
+        self.last_operator_popup_closed = False
         self._monitor          = monitor   # DeviceMonitor reference for pause/resume
         self.instrument_registry = getattr(monitor, "registry", None)
         self.psu_host = SelfTestPSUHost(self)
@@ -3088,7 +3131,26 @@ class SelfTestWorker(QThread):
             return False, None, None
 
     def _enable_equipment_ch3(self):
-        self.psu.configure_channel(3, 5.0, 1.0)
+        """Rearm CH3 protection, enabling/restoring its output only if needed."""
+        def restore_ch3(inst):
+            state = str(inst.query(":OUTP? CH3")).strip().upper()
+            if state not in ("0", "1", "OFF", "ON"):
+                raise RuntimeError(f"Invalid PSU CH3 readback: {state!r}")
+            is_on = state in ("1", "ON")
+            if not is_on:
+                inst.write("SOUR3:VOLT 5.0")
+                inst.write("SOUR3:CURR 1.0")
+            inst.write("SOUR3:CURR:PROT 1.2")
+            inst.write("SOUR3:CURR:PROT:STAT ON")
+            if is_on:
+                return
+            self.check_abort()
+            inst.write("SOUR3:CURR:PROT:CLE")
+            inst.write(":OUTP CH3,ON")
+            state = str(inst.query(":OUTP? CH3")).strip().upper()
+            if state not in ("1", "ON"):
+                raise RuntimeError(f"PSU CH3 ON was not verified ({state!r})")
+        self._equipment_psu_transaction(restore_ch3)
 
     def _recover_relay_failure(self, relay_name: str) -> str:
         """Full Test-style PSU/CH3 classification followed by independent ISTJ recovery."""
@@ -3124,21 +3186,23 @@ class SelfTestWorker(QThread):
                 return "abort"
             if ch3_state == "OFF":
                 print("[EQUIPMENT RECOVERY] Selected recovery path=CH3_OFF_RESTORE")
-                self._enable_equipment_ch3()
                 self._relay_recovery_snapshot_required = True
                 self._pending_ch1_restore_after_relay = ch1_state == "ON"
             else:
                 print("[EQUIPMENT RECOVERY] Selected recovery path=CH3_ALREADY_ON")
                 self._pending_ch1_restore_after_relay = False
+            # CH3 protection can be disabled after PSU recovery even when the
+            # output readback is already ON, so rearm it on both recovery paths.
+            self._enable_equipment_ch3()
             if self.abort_event.is_set():
                 return "abort"
             status = STM32RelayController.recover_and_sync_once(
                 self, abort_event=self.abort_event,
             )
-            print(f"[ISTJ RECOVERY] Automatic Retry {'succeeded' if status in ('SYNC_CONFIRMED', 'ALREADY_SYNCED') else 'failed'} status={status}")
+            print(f"[ISTJ RECOVERY] Automatic Retry {'succeeded' if status == 'SYNC_CONFIRMED' else 'failed'} status={status}")
             if self.abort_event.is_set() or status == "ABORTED":
                 return "abort"
-            if status not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+            if status != "SYNC_CONFIRMED":
                 return "prompt"
             if self._relay_recovery_snapshot_required:
                 print(f"[RELAY TRACKER] Saved state count={len(SharedRelayStateTracker.snapshot())}")
@@ -3165,7 +3229,7 @@ class SelfTestWorker(QThread):
         )
         if self.abort_event.is_set() or status == "ABORTED":
             return "abort"
-        if status in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+        if status == "SYNC_CONFIRMED":
             if self._relay_recovery_snapshot_required:
                 if not self._restore_equipment_relay_snapshot():
                     return "recovery_failed"
@@ -3189,7 +3253,18 @@ class SelfTestWorker(QThread):
         print("[CH1 RECOVERY] Decision=RESTORE_ON")
         try:
             self.check_abort()
-            self.psu.configure_channel(1, 28.0, 2.6)
+            def restore_ch1(inst):
+                inst.write("SOUR1:VOLT 28.0")
+                inst.write("SOUR1:CURR 2.6")
+                inst.write("SOUR1:CURR:PROT 2.8")
+                inst.write("SOUR1:CURR:PROT:STAT ON")
+                self.check_abort()
+                inst.write("SOUR1:CURR:PROT:CLE")
+                inst.write(":OUTP CH1,ON")
+                state = str(inst.query(":OUTP? CH1")).strip().upper()
+                if state not in ("1", "ON"):
+                    raise RuntimeError(f"PSU CH1 ON was not verified ({state!r})")
+            self._equipment_psu_transaction(restore_ch1)
             self.check_abort()
             print("[CH1 RECOVERY] Readback=ON; completed")
             self._pending_ch1_restore_after_relay = False
@@ -3495,9 +3570,7 @@ class SelfTestWorker(QThread):
         )
         for channel in (1, 2):
             if results.get(channel, {}).get("verified_off", False):
-                self.log_signal.emit(
-                    f"[{phase}] PSU CH{channel} forced OFF and verified.", False
-                )
+                print(f"[{phase}] PSU CH{channel} forced OFF and verified.", flush=True)
             else:
                 self.log_signal.emit(
                     f"[{phase}] PSU CH{channel} OFF could not be verified.", True
@@ -3882,7 +3955,20 @@ class SelfTestWorker(QThread):
                 # both the earlier "WriteFile...PermissionError" (stale
                 # handle reused) and the later "Access is denied" (listener
                 # and relay controller each opening their own handle).
-                sync_ok = STM32RelayController.send_with_retry(STM32RelayController.sync)
+                # SYNC now returns a response when the controller is already
+                # synchronized too, so an empty response is a genuine failure.
+                readiness = STM32RelayController.prepare_and_sync(
+                    max_attempts=3,
+                    delay=0.5,
+                    screen=self,
+                    abort_event=self.abort_event,
+                    return_metadata=True,
+                )
+                sync_status = (
+                    readiness.get("status") if isinstance(readiness, dict)
+                    else readiness
+                )
+                sync_ok = sync_status == "SYNC_CONFIRMED"
                 if sync_ok:
                     sync_ready = True
                     self._prestep_log("[PRE-STEP] ISTJ sync confirmed ✓", False)
@@ -3895,17 +3981,14 @@ class SelfTestWorker(QThread):
                     # should always start from the board's own power-on
                     # default state, not whatever was left active before.
                 else:
-                    if ch3_already_on:
-                        sync_ready = True
-                        # CH3 was already ON and the ISTJ COM port is present, so the
-                        # board is already up and in sync — this is not an error.
-                        self._prestep_log(
-                            "[PRE-STEP] Board already in sync — ISTJ COM port detected ✓", False)
-                    else:
-                        sync_ready = False
-                        # CH3 was enabled but relay synchronization failed.
-                        self._prestep_log(
-                            "[PRE-STEP] ISTJ sync failed — board may not have booted yet", True)
+                    sync_ready = False
+                    detail = (
+                        readiness.get("error", "") if isinstance(readiness, dict)
+                        else getattr(STM32RelayController, "_last_sync_error", "")
+                    )
+                    self._prestep_log(
+                        "[PRE-STEP] ISTJ verified sync failed"
+                        + (f": {detail}" if detail else ""), True)
             else:
                 sync_ready = False
                 self._prestep_log("[PRE-STEP] No COM port found — cannot sync ISTJ", False)
@@ -3983,7 +4066,7 @@ class SelfTestWorker(QThread):
                 _monitor._disconnected_devices.discard("Oscilloscope")
                 if _monitor._worker is not None:
                     _monitor._worker.device_status["Oscilloscope"] = True
-            self.log_signal.emit("[HANDBACK] Oscilloscope handle returned to DeviceMonitor ✓", False)
+            print("[HANDBACK] Oscilloscope handle returned to DeviceMonitor ✓", flush=True)
         except Exception as e:
             self.log_signal.emit(f"[HANDBACK] Oscilloscope handback failed (non-fatal): {e}", False)
         finally:
@@ -4072,7 +4155,7 @@ class SelfTestWorker(QThread):
             _monitor._disconnected_devices.discard("DMM (Digital Multimeter)")
             _worker.device_status["DMM (Digital Multimeter)"] = True
             self._dmm_handed_back = True
-            self.log_signal.emit("[HANDBACK] DMM handle returned to DeviceMonitor ✓", False)
+            print("[HANDBACK] DMM handle returned to DeviceMonitor ✓", flush=True)
         except Exception as e:
             self.log_signal.emit(f"[HANDBACK] DMM handback failed (non-fatal): {e}", False)
     def _wait_for_istj_com(self, max_s: float, settle_s: float = 1.5):
@@ -4235,9 +4318,9 @@ class SelfTestWorker(QThread):
                 # final CH1/CH2 cleanup. The dialog resumes monitoring only
                 # after the result or abort cleanup has finished.
                 self._handback_oscilloscope()
-                self.log_signal.emit(
+                print(
                     "[SELF-TEST] Non-MCU device sessions handed back; monitoring resumes after cleanup",
-                    False,
+                    flush=True,
                 )
             if name == "DMM (Digital Multimeter)" and not self.all_devices:
                 try:
@@ -5142,6 +5225,7 @@ class SelfTestDialog(QDialog):
         # signal) could see a stale set() from an earlier popup and return
         # before the operator has actually clicked OK.
         self._worker._operator_event.clear()
+        self._worker.last_operator_popup_closed = False
         popup = OperatorInfoPopup(
             title=title,
             message=message,
@@ -5151,6 +5235,8 @@ class SelfTestDialog(QDialog):
         )
         self._active_operator_popups.append(popup)   # NEW
         def _cleanup(_):
+            if getattr(popup, "operator_response", None) == "CLOSE":
+                self._append("Operator clicked Close", True)
             self._worker._operator_event.set()
             if popup in self._active_operator_popups:   # NEW
                 self._active_operator_popups.remove(popup)
@@ -5164,6 +5250,8 @@ class SelfTestDialog(QDialog):
         if self._defer_popup_if_aborting("yesno", (title, message, image_path)):
             return
         self._worker._operator_event.clear()
+        self._worker.last_operator_response = None
+        self._worker.last_operator_popup_closed = False
         popup = OperatorInfoPopup(
             title=title,
             message=message,
@@ -5173,7 +5261,12 @@ class SelfTestDialog(QDialog):
         )
         self._active_operator_popups.append(popup)   # NEW
         def _on_finished(_result_code):
-            self._worker.last_operator_response = popup.operator_response  # "YES" or "NO"
+            if popup.operator_response == "CLOSE":
+                self._worker.last_operator_response = "NO"
+                self._worker.last_operator_popup_closed = True
+                self._append("Operator clicked Close", True)
+            else:
+                self._worker.last_operator_response = popup.operator_response  # "YES" or "NO"
             self._worker._operator_event.set()
             if popup in self._active_operator_popups:   # NEW
                 self._active_operator_popups.remove(popup)
@@ -5196,6 +5289,12 @@ class SelfTestDialog(QDialog):
         )
         self._active_operator_popups.append(popup)   # NEW
         def _remove(_result):
+            if popup.operator_response == "CLOSE":
+                self._append("Operator clicked Close", True)
+                if hasattr(popup, "yes_btn"):
+                    popup.operator_response = "NO"
+                    self._worker.last_operator_response = "NO"
+                    self._worker.last_operator_popup_closed = True
             if popup in self._active_operator_popups:
                 self._active_operator_popups.remove(popup)
             QTimer.singleShot(0, self._flush_deferred_popup_requests)

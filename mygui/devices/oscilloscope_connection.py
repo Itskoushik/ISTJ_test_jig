@@ -700,6 +700,125 @@ class OscilloscopeConnection:
             logger.error(f"[Autoset] Failed to send autoset command: {e}")
             return False
 
+
+def validate_oscilloscope_for_startup(screen) -> bool:
+    """Validate the borrowed scope session without replacing or retiring it.
+
+    The application registry is authoritative when present. A failed startup
+    precheck is read-only: it does not close the session, scan VISA resources,
+    or publish a disconnected state. Connection Screen owns rediscovery.
+    """
+    registry = getattr(screen, "instrument_registry", None)
+    session = None
+    if registry is not None:
+        try:
+            session = registry.get("oscilloscope")
+        except Exception as exc:
+            logger.warning("Scope startup precheck could not read registry: %s", exc)
+            return False
+        if not session.connected or session.handle is None:
+            logger.warning("Scope startup precheck found no published registry session")
+            return False
+        instrument = session.handle
+    else:
+        owner = getattr(screen, "psu_owner", None)
+        instrument = getattr(owner, "oscilloscope_connection", None) if owner is not None else None
+        if instrument is None:
+            previous = getattr(screen, "osc_conn", None)
+            instrument = getattr(previous, "instrument", None) if previous is not None else None
+    if instrument is None:
+        return False
+    previous = getattr(screen, "osc_conn", None)
+    try:
+        from math import isfinite
+        timeout_missing = object()
+        old_timeout = getattr(instrument, "timeout", timeout_missing)
+        with OSC_SESSION_LOCK:
+            with OSC_IO_LOCK:
+                if old_timeout is not timeout_missing:
+                    try:
+                        timeout_value = float(old_timeout)
+                        if not isfinite(timeout_value) or timeout_value > 2000:
+                            instrument.timeout = 2000
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+                try:
+                    identity = str(instrument.query("*IDN?")).strip()
+                finally:
+                    if old_timeout is not timeout_missing:
+                        try:
+                            instrument.timeout = old_timeout
+                        except Exception:
+                            pass
+        validator = (previous if previous is not None
+                     and getattr(previous, "instrument", None) is instrument else None)
+        if validator is None:
+            validator = OscilloscopeConnection()
+        if not identity or not validator._is_oscilloscope(identity):
+            logger.warning("Scope startup precheck rejected instrument identity: %r", identity)
+            return False
+        if session is not None and session.identity:
+            observed_parts = [part.strip().casefold() for part in identity.split(",")]
+            expected_parts = [part.strip().casefold() for part in session.identity.split(",")]
+            if (len(observed_parts) < 3 or len(expected_parts) < 3
+                    or observed_parts[:3] != expected_parts[:3]):
+                logger.warning("Scope startup precheck found a registry identity mismatch")
+                return False
+        if session is not None:
+            validator.rm = session.resource_manager
+            validator.resource_string = session.resource_name
+        else:
+            validator.rm = getattr(previous, "rm", None)
+            validator.resource_string = getattr(previous, "resource_string", None)
+        validator.instrument = instrument
+        parse_identity = getattr(validator, "_parse_idn_response", None)
+        if callable(parse_identity):
+            validator.identification = parse_identity(identity)
+        screen.osc_conn = validator
+        owner = getattr(screen, "psu_owner", None)
+        if owner is not None:
+            owner.oscilloscope_connection = instrument
+        logger.info("Scope registry session validated for test startup: %s", identity)
+        return True
+    except Exception as exc:
+        logger.warning("Scope startup readiness probe failed: %s: %s", type(exc).__name__, exc)
+        return False
+
+
+def release_test_oscilloscope(screen) -> None:
+    """Drop a test screen's scope wrapper without closing a shared live session.
+
+    Test screens borrow the connection screen/DeviceMonitor VISA session.
+    Closing that borrowed instrument while leaving it published in the
+    registry makes the next pre-initialization fail against a stale handle.
+    Locally recovered, unpublished scope sessions are still closed normally.
+    """
+    connection = getattr(screen, "osc_conn", None)
+    if connection is None:
+        return
+
+    instrument = getattr(connection, "instrument", None)
+    shared_handles = []
+    registry = getattr(screen, "instrument_registry", None)
+    if registry is not None:
+        try:
+            session = registry.get("oscilloscope")
+            if session.connected and session.handle is not None:
+                shared_handles.append(session.handle)
+        except Exception:
+            pass
+    owner = getattr(screen, "psu_owner", None)
+    owner_handle = getattr(owner, "oscilloscope_connection", None) if owner is not None else None
+    if owner_handle is not None:
+        shared_handles.append(owner_handle)
+
+    if instrument is not None and not any(instrument is handle for handle in shared_handles):
+        try:
+            connection.close_instrument_only()
+        except Exception as exc:
+            logger.warning("Could not close test-owned oscilloscope session: %s", exc)
+    screen.osc_conn = None
+
 def main():
     """
     Example usage of the OscilloscopeConnection module.

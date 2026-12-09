@@ -15,14 +15,14 @@ from tests import box_init
 
 
 class IstjReadinessTests(unittest.TestCase):
-    def test_empty_reply_is_already_synced_without_health_probe_or_retry(self):
+    def test_empty_reply_is_not_ready_and_does_not_use_device_info_fallback(self):
         with patch.object(STM32RelayController, "_cached_port", "COM6"), \
              patch.object(STM32RelayController, "sync",
                           side_effect=lambda: setattr(STM32RelayController, "_last_sync_rx_empty", True) or False) as sync, \
-             patch.object(STM32RelayController, "get_device_info") as health_probe:
-            result = STM32RelayController.wait_until_ready(max_attempts=5, delay=1)
+             patch.object(STM32RelayController, "get_device_info", return_value={"ack": True}) as health_probe:
+            result = STM32RelayController.wait_until_ready(max_attempts=1, delay=0)
 
-        self.assertEqual(result, "ALREADY_SYNCED")
+        self.assertEqual(result, "CONTROLLER_UNAVAILABLE")
         sync.assert_called_once_with()
         health_probe.assert_not_called()
 
@@ -99,7 +99,9 @@ class StartupStatusTests(unittest.TestCase):
     def _prepare_startup(self, screen_type, screen):
         # Isolate this screen-level test from any application DeviceMonitor
         # left active by other tests in the same discovery process.
-        with patch.object(single_test_interface.QApplication, "instance", return_value=None):
+        with patch.object(single_test_interface.QApplication, "instance", return_value=None), \
+             patch("devices.apx_analyzer.validate_registered_apx_session",
+                   return_value=(True, "")):
             return screen_type._prepare_startup_hardware(screen)
 
     def test_both_screens_emit_clean_statuses_in_startup_order_and_keep_timing_in_terminal(self):
@@ -107,8 +109,8 @@ class StartupStatusTests(unittest.TestCase):
             with self.subTest(screen=screen_type.__name__):
                 screen = self._screen(screen_type)
                 output = StringIO()
-                with patch.object(dmm_reader, "ensure_dmm_connected", return_value=True), \
-                     patch.object(STM32RelayController, "prepare_and_sync", return_value="ALREADY_SYNCED"), \
+                with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=True), \
+                     patch.object(STM32RelayController, "prepare_and_sync", return_value="SYNC_CONFIRMED"), \
                      redirect_stdout(output):
                     ready, error = self._prepare_startup(screen_type, screen)
 
@@ -156,15 +158,17 @@ class StartupStatusTests(unittest.TestCase):
         for screen_type in self.SCREEN_TYPES:
             with self.subTest(screen=screen_type.__name__):
                 screen = self._screen(screen_type)
-                with patch.object(dmm_reader, "ensure_dmm_connected", return_value=False), \
-                     patch.object(STM32RelayController, "prepare_and_sync") as readiness:
+                with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=False), \
+                     patch.object(STM32RelayController, "prepare_and_sync",
+                                  return_value="SYNC_CONFIRMED") as readiness:
                     ready, _ = self._prepare_startup(screen_type, screen)
                 self.assertFalse(ready)
                 messages = [call.args[0] for call in screen.log_signal.emit.call_args_list]
                 self.assertIn("PSU Connected", messages)
                 self.assertIn("DMM Connection Failed", messages)
                 self.assertNotIn("DMM Connected", messages)
-                readiness.assert_not_called()
+                self.assertIn("Microcontroller Connected ✓", messages)
+                readiness.assert_called_once()
 
     def test_startup_dmm_recovery_diagnostics_go_to_terminal(self):
         for screen_type in self.SCREEN_TYPES:

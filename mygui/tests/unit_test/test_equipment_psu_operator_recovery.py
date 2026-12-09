@@ -275,6 +275,8 @@ class EquipmentPSUOperatorRecoveryTests(unittest.TestCase):
             ("write", "*CLS"),
             ("write", "SOUR1:VOLT 14.0"),
             ("write", "SOUR1:CURR 1.0"),
+            ("write", "SOUR1:CURR:PROT 1.2"),
+            ("write", "SOUR1:CURR:PROT:STAT ON"),
             ("write", ":OUTP CH1,ON"),
             ("query", ":OUTP? CH1"),
         ])

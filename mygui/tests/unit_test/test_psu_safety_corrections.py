@@ -245,7 +245,8 @@ class PSUSafetyCorrectionTests(unittest.TestCase):
                 stale.write.assert_not_called()
                 self.assertEqual(
                     [call.args[0] for call in current.write.call_args_list],
-                    [":OUTP CH1,OFF", ":OUTP CH2,OFF"],
+                    [":OUTP CH1,OFF", "SOUR1:CURR:PROT:STAT OFF",
+                     ":OUTP CH2,OFF", "SOUR2:CURR:PROT:STAT OFF"],
                 )
                 self.assertEqual(
                     [call.args[0] for call in current.query.call_args_list],
@@ -540,6 +541,21 @@ class PSUSafetyCorrectionTests(unittest.TestCase):
             self.assertIsNone(result["value"])
         inst.write.assert_not_called()
         inst.query.assert_not_called()
+
+    def test_ch1_current_log_includes_limits_for_pass_and_fail(self):
+        passing = check_current_ch1(
+            object(), transaction=lambda _operation: 1.5,
+        )
+        failing = check_current_ch1(
+            object(), transaction=lambda _operation: 1.0,
+        )
+
+        self.assertEqual(passing["result"], "PASS")
+        self.assertIn("[1.30–2.00 A]", passing["observation"])
+        self.assertEqual(failing["result"], "FAIL")
+        self.assertIn("[1.30–2.00 A]", failing["observation"])
+        self.assertNotIn("Limits:", passing["observation"])
+        self.assertNotIn("Limits:", failing["observation"])
 
     def test_voltage_monitor_rejects_missing_transaction_callback(self):
         with self.assertRaisesRegex(ValueError, "shared PSU transaction"):

@@ -140,7 +140,13 @@ class TuningOrSkipPopup(QDialog):
 
     def _pick_tune(self): self._choice = "tune"; self.accept()
     def _pick_skip(self): self._choice = "skip"; self.accept()
-    def closeEvent(self, e): self._choice = "tune"; e.accept()
+    def closeEvent(self, e):
+        if e.spontaneous():
+            logger = getattr(self.parent(), "log_signal", None)
+            if logger is not None:
+                logger.emit("Operator clicked Close", True)
+        self._choice = "tune"
+        e.accept()
     def get_choice(self): return self._choice
 
 

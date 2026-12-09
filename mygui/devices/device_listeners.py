@@ -1,5 +1,7 @@
 from PyQt5.QtCore import QThread, pyqtSignal
 import time
+import math
+import numbers
 from threading import Event, Lock
 from devices.device_types import DeviceType
 from psu.psu_transactions import run_psu_transaction
@@ -20,6 +22,61 @@ class DeviceListener(QThread):
 
     def stop(self):
         self._running = False
+        self.requestInterruption()
+
+    def _acquire_poll_lock(self, lock, interval=0.1) -> bool:
+        """Wait for a shared I/O lock without making stop() wait behind it."""
+        acquire = getattr(lock, "acquire", None)
+        if not callable(acquire):
+            # Preserve the context-manager lock adapters used by integrations
+            # and tests. Real application locks expose timed acquire below.
+            lock.__enter__()
+            self._poll_lock_context_managed = True
+            return True
+        self._poll_lock_context_managed = False
+        while self._running and not self.isInterruptionRequested():
+            try:
+                if acquire(timeout=interval):
+                    return True
+            except TypeError:
+                # Compatibility for lock-like wrappers without timed acquire.
+                if acquire(False):
+                    return True
+        return False
+
+    def _release_poll_lock(self, lock):
+        if getattr(self, "_poll_lock_context_managed", False):
+            self._poll_lock_context_managed = False
+            lock.__exit__(None, None, None)
+            return
+        lock.release()
+
+    @staticmethod
+    def _bounded_idn_query(resource, timeout_ms):
+        """Ensure monitor probes never inherit an infinite/huge VISA timeout."""
+        missing = object()
+        try:
+            previous_timeout = resource.timeout
+        except Exception:
+            previous_timeout = missing
+
+        changed = False
+        if previous_timeout is not missing:
+            if previous_timeout is None:
+                value = math.inf
+            elif isinstance(previous_timeout, numbers.Real):
+                value = float(previous_timeout)
+            else:
+                value = None
+            if value is not None:
+                if not math.isfinite(value) or value > timeout_ms:
+                    resource.timeout = timeout_ms
+                    changed = True
+        try:
+            return resource.query("*IDN?")
+        finally:
+            if changed:
+                resource.timeout = previous_timeout
 
     def _begin_poll(self) -> bool:
         with self._poll_state_lock:
@@ -60,6 +117,13 @@ class PSUListener(DeviceListener):
         self.psu_inst = psu_inst
         self.psu_lock = psu_lock
         self.psu_owner = psu_owner
+        # DeviceMonitor assigns the registry generation when this listener is
+        # attached. Capture both values when a failure is detected so a queued
+        # signal cannot retire a later recovered session after this listener
+        # has been rebound.
+        self.registry_generation = None
+        self.disconnect_handle = None
+        self.disconnect_generation = None
         self.fail_count = 0   # 👈 important
 
     # AFTER
@@ -101,6 +165,8 @@ class PSUListener(DeviceListener):
                 if self.fail_count < 2:
                     self.msleep(self.poll_ms)
                     continue
+                self.disconnect_handle = self.psu_inst
+                self.disconnect_generation = self.registry_generation
                 self.disconnected.emit(
                     DeviceType.PSU,
                     "Power Supply disconnected (USB/VISA lost)"
@@ -225,16 +291,28 @@ class OscilloscopeListener(DeviceListener):
             self.msleep(300)   # settle delay — lets new VISA handle stabilize after resume
             if not self._begin_poll():
                 continue
+            acquired = False
+            failure = None
             try:
                 from devices.oscilloscope_connection import OSC_IO_LOCK
-                with OSC_IO_LOCK:
-                    resp = self.resource.query("*IDN?")
-                self._end_poll()
+                if not self._acquire_poll_lock(OSC_IO_LOCK):
+                    return
+                acquired = True
+                resp = self._bounded_idn_query(self.resource, timeout_ms=5000)
                 if not resp:
-                    raise Exception("Empty IDN")
-                self.fail_count = 0
-            except Exception:
+                    failure = RuntimeError("Empty IDN")
+            except Exception as exc:
+                failure = exc
+            finally:
+                if acquired:
+                    try:
+                        self._release_poll_lock(OSC_IO_LOCK)
+                    except Exception:
+                        pass
                 self._end_poll()
+            if not self._running or self.isInterruptionRequested():
+                return
+            if failure is not None:
                 self.fail_count += 1
                 if self.fail_count < 2:
                     self.msleep(self.poll_ms)
@@ -244,6 +322,7 @@ class OscilloscopeListener(DeviceListener):
                     "Oscilloscope disconnected (VISA lost)"
                 )
                 return
+            self.fail_count = 0
             self.msleep(self.poll_ms)
 
 
@@ -268,21 +347,32 @@ class DMMListener(DeviceListener):
             self.msleep(300)   # settle delay — lets new VISA handle stabilize after resume
             if not self._begin_poll():
                 continue
+            acquired = False
+            failure = None
             try:
-                with self.io_lock:
-                    if self.session_provider is not None:
-                        session = self.session_provider()
-                        if (not session.connected
-                                or session.handle is not self.resource):
-                            self._end_poll()
-                            return
-                    resp = self.resource.query("*IDN?")
-                self._end_poll()
+                if not self._acquire_poll_lock(self.io_lock):
+                    return
+                acquired = True
+                if self.session_provider is not None:
+                    session = self.session_provider()
+                    if (not session.connected
+                            or session.handle is not self.resource):
+                        return
+                resp = self._bounded_idn_query(self.resource, timeout_ms=3000)
                 if not resp:
-                    raise Exception("Empty IDN")
-                self.fail_count = 0
-            except Exception:
+                    failure = RuntimeError("Empty IDN")
+            except Exception as exc:
+                failure = exc
+            finally:
+                if acquired:
+                    try:
+                        self._release_poll_lock(self.io_lock)
+                    except Exception:
+                        pass
                 self._end_poll()
+            if not self._running or self.isInterruptionRequested():
+                return
+            if failure is not None:
                 self.fail_count += 1
                 if self.fail_count < 2:
                     self.msleep(self.poll_ms)
@@ -292,7 +382,7 @@ class DMMListener(DeviceListener):
                     "DMM disconnected (VISA lost)"
                 )
                 return
-
+            self.fail_count = 0
             self.msleep(self.poll_ms)
 
 

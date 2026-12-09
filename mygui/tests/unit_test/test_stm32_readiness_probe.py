@@ -86,7 +86,7 @@ class STM32ReadinessProbeTests(unittest.TestCase):
         finally:
             Controller._default_state_conn, Controller._cached_port = old_conn, old_port
 
-    def test_empty_sync_response_is_already_synced_after_enumeration_open_and_write(self):
+    def test_empty_sync_response_is_failure_not_already_synced(self):
         serial = self._cached_serial()
         serial.port = "COM79"
         writes = []
@@ -101,9 +101,41 @@ class STM32ReadinessProbeTests(unittest.TestCase):
                  patch.object(Controller, "_read_exact_frame", return_value=b""), \
                  patch.object(stm32_commands.time, "sleep"):
                 result = Controller.prepare_and_sync(max_attempts=1, delay=0)
-            self.assertEqual(result, "ALREADY_SYNCED")
+            self.assertEqual(result, "CONTROLLER_UNAVAILABLE")
             self.assertEqual([payload[3] for payload in writes], [0xFF])
+            self.assertIsNone(Controller._default_state_conn)
+            self.assertIsNone(Controller._cached_port)
+            serial.close.assert_called_once()
+        finally:
+            Controller._default_state_conn, Controller._cached_port = old_conn, old_port
+
+    def test_already_synced_controller_sync_response_is_accepted_without_unsync(self):
+        serial = self._cached_serial()
+        serial.port = "COM79"
+        writes = []
+        serial.write.side_effect = lambda data: writes.append(bytes(data))
+        sync_payload = [0x02, 0x35, 0x02, 0xFF, 0x01, 0x03, 0x0D]
+        sync_ack = bytes([
+            0x02, 0x35, 0x02, 0xFF, 0x01,
+            Controller.crc8(sync_payload), 0x03, 0x0D,
+        ])
+        ports = [SimpleNamespace(device="COM79", description="STM32 Virtual COM", vid=0x0483)]
+        old_conn, old_port = Controller._default_state_conn, Controller._cached_port
+        Controller._default_state_conn = None
+        Controller._cached_port = None
+        try:
+            with patch.object(Controller, "_get_stm32_ports", return_value=ports), \
+                 patch.object(stm32_commands.serial, "Serial", return_value=serial), \
+                 patch.object(Controller, "_read_exact_frame", return_value=sync_ack):
+                result = Controller.prepare_and_sync(
+                    max_attempts=1, delay=0,
+                )
+            self.assertEqual(result, "SYNC_CONFIRMED")
+            self.assertEqual(writes, [
+                bytes([0x02, 0x35, 0x02, 0xFF, 0x00, 0x98, 0x03, 0x0D]),
+            ])
             self.assertIs(Controller._default_state_conn, serial)
+            serial.close.assert_not_called()
         finally:
             Controller._default_state_conn, Controller._cached_port = old_conn, old_port
 
@@ -158,13 +190,16 @@ class STM32ReadinessProbeTests(unittest.TestCase):
         old_conn, old_port = Controller._default_state_conn, Controller._cached_port
         Controller._default_state_conn = None
         Controller._cached_port = None
+        sync_payload = [0x02, 0x35, 0x02, 0xFF, 0x01, 0x03, 0x0D]
+        sync_ack = bytes([0x02, 0x35, 0x02, 0xFF, 0x01,
+                          Controller.crc8(sync_payload), 0x03, 0x0D])
         try:
             with patch.object(Controller, "_get_stm32_ports", side_effect=[[], [port]]) as scan, \
                  patch.object(stm32_commands.serial, "Serial", return_value=serial), \
-                 patch.object(Controller, "_read_exact_frame", return_value=b""), \
+                 patch.object(Controller, "_read_exact_frame", return_value=sync_ack), \
                  patch.object(stm32_commands.time, "sleep") as wait:
                 result = Controller.prepare_and_sync(max_attempts=2, delay=0.25)
-            self.assertEqual(result, "ALREADY_SYNCED")
+            self.assertEqual(result, "SYNC_CONFIRMED")
             self.assertEqual(scan.call_count, 2)
             wait.assert_called_once_with(0.25)
             self.assertIs(Controller._default_state_conn, serial)
@@ -180,11 +215,14 @@ class STM32ReadinessProbeTests(unittest.TestCase):
         old_conn, old_port = Controller._default_state_conn, Controller._cached_port
         Controller._default_state_conn = stale
         Controller._cached_port = "COM41"
+        sync_payload = [0x02, 0x35, 0x02, 0xFF, 0x01, 0x03, 0x0D]
+        sync_ack = bytes([0x02, 0x35, 0x02, 0xFF, 0x01,
+                          Controller.crc8(sync_payload), 0x03, 0x0D])
         try:
             with patch.object(Controller, "_get_stm32_ports", return_value=[port]), \
                  patch.object(stm32_commands.serial, "Serial", return_value=fresh) as open_serial, \
-                 patch.object(Controller, "_read_exact_frame", return_value=b""):
-                self.assertEqual(Controller.prepare_and_sync(max_attempts=1, delay=0), "ALREADY_SYNCED")
+                 patch.object(Controller, "_read_exact_frame", return_value=sync_ack):
+                self.assertEqual(Controller.prepare_and_sync(max_attempts=1, delay=0), "SYNC_CONFIRMED")
             stale.close.assert_called_once_with()
             open_serial.assert_called_once_with("COM80", Controller.BAUDRATE, timeout=0.05)
             self.assertIs(Controller._default_state_conn, fresh)

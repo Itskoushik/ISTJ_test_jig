@@ -1,4 +1,4 @@
-﻿"""Mocked regressions for startup readiness, async discovery, and abort gating."""
+"""Mocked regressions for startup readiness, async discovery, and abort gating."""
 import ast
 import threading
 import unittest
@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 from PyQt5.QtCore import QThread
 from core import dmm_reader
 from core.stm32_commands import STM32RelayController
+from devices.instrument_registry import InstrumentRegistry
 from screens import full_test_screen, single_test_interface
 from tests.unit_test.source_reading import read_python_source
 
@@ -63,21 +64,176 @@ class StartupAndRecoveryTests(unittest.TestCase):
     def _prepare_startup(self, screen_type, screen):
         # These unit tests exercise the screen's own setup. Application-wide
         # DeviceMonitor state is covered by the CH3 lifecycle tests.
-        with patch.object(single_test_interface.QApplication, "instance", return_value=None):
+        apx_ready = getattr(screen, "_apx_validation_ok", True)
+        with patch.object(single_test_interface.QApplication, "instance", return_value=None), \
+             patch("devices.apx_analyzer.validate_registered_apx_session",
+                   return_value=(apx_ready, "mock APx not ready")):
             return screen_type._prepare_startup_hardware(screen)
+
+    def test_startup_collects_independent_failures_including_istj_after_apx_failure(self):
+        for screen_type in self.SCREENS:
+            with self.subTest(screen=screen_type.__name__):
+                screen = self._startup_screen()
+                screen._apx_validation_ok = False
+                with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=False) as dmm, \
+                     patch.object(STM32RelayController, "prepare_and_sync",
+                                  return_value="CONTROLLER_UNAVAILABLE") as istj:
+                    ready, error = self._prepare_startup(screen_type, screen)
+
+                self.assertFalse(ready)
+                self.assertIn("APx", error)
+                self.assertIn("DMM", error)
+                self.assertIn("ISTJ Controller", error)
+                self.assertTrue(screen._events)
+                dmm.assert_called_once()
+                istj.assert_called_once()
+                self.assertIn(
+                    ("APx Connection Failed", True),
+                    [call.args for call in screen.log_signal.emit.call_args_list],
+                )
+
+    def test_four_precheck_cycles_keep_apx_and_dmm_failures_independent(self):
+        # Simulate returning to Connection Screen and retrying Single/Full Test
+        # with different disconnected devices over four consecutive cycles.
+        cycles = (
+            (False, True, {"APx"}),
+            (True, False, {"DMM"}),
+            (False, False, {"APx", "DMM"}),
+            (True, True, set()),
+        )
+        for screen_type in self.SCREENS:
+            for index, (apx_ok, dmm_ok, expected_failures) in enumerate(cycles, 1):
+                with self.subTest(screen=screen_type.__name__, cycle=index):
+                    screen = self._startup_screen()
+                    screen._apx_validation_ok = apx_ok
+
+                    def status(device, connected):
+                        screen._startup_hardware_status[device] = connected
+
+                    screen._emit_startup_hardware_status = status
+                    with patch.object(dmm_reader, "validate_dmm_for_startup",
+                                      return_value=dmm_ok), \
+                         patch.object(STM32RelayController, "prepare_and_sync",
+                                      return_value="SYNC_CONFIRMED"):
+                        ready, detail = self._prepare_startup(screen_type, screen)
+
+                    actual_failures = {
+                        name for name, connected in screen._startup_hardware_status.items()
+                        if connected is False
+                    }
+                    self.assertEqual(actual_failures, expected_failures)
+                    self.assertEqual(ready, not expected_failures, detail)
+                    if not apx_ok:
+                        self.assertIn("APx", detail)
+                    else:
+                        self.assertNotIn("APx", detail)
+                    if not dmm_ok:
+                        self.assertIn("DMM", detail)
+                    else:
+                        self.assertNotIn("DMM", detail)
+
+    def test_apx_precheck_failure_recovers_psu_transport_without_retiring_old_handle(self):
+        for screen_type in self.SCREENS:
+            with self.subTest(screen=screen_type.__name__):
+                screen = self._startup_screen()
+                screen._apx_validation_ok = False
+                manager = MagicMock()
+                old = MagicMock()
+                old.resource_name = "USB0::0x1AB1::0x0E11::SERIAL::INSTR"
+                old.query.side_effect = OSError("VI_ERROR_IO after USB device removal")
+                candidate = MagicMock()
+                candidate.resource_name = old.resource_name
+                candidate.query.side_effect = lambda command: (
+                    "RIGOL TECHNOLOGIES,DP832,SERIAL,1.0"
+                    if command == "*IDN?" else "ON"
+                )
+                owner = SimpleNamespace(
+                    psu_inst=old,
+                    psu_lock=screen.psu_lock,
+                    psu_connection=old.resource_name,
+                    psu_identity="RIGOL TECHNOLOGIES,DP832,SERIAL,1.0",
+                    resource_managers={"psu": manager},
+                )
+                screen.psu_owner = owner
+                screen.psu_inst = old
+                screen.rm = manager
+
+                with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=True), \
+                     patch.object(STM32RelayController, "prepare_and_sync",
+                                  return_value="SYNC_CONFIRMED"), \
+                     patch("psu.psu_helpers.open_fresh_dp832_session",
+                           return_value=(candidate, old.resource_name,
+                                         owner.psu_identity)) as recover:
+                    ready, error = self._prepare_startup(screen_type, screen)
+
+                self.assertFalse(ready)
+                self.assertIn("APx", error)
+                self.assertNotIn("PSU", error)
+                self.assertIs(owner.psu_inst, candidate)
+                self.assertIs(owner.previous_psu_inst, old)
+                self.assertIs(screen.psu_inst, candidate)
+                old.close.assert_not_called()
+                recover.assert_called_once()
+
+    def test_apx_registry_health_requires_same_owner_and_registry_handle(self):
+        from devices.apx_analyzer import APX_SESSION_OWNER, validate_registered_apx_session
+        from devices.instrument_registry import InstrumentRegistry
+
+        registry = InstrumentRegistry()
+        handle = object()
+        registry.publish("audio_analyzer", handle, identity="APx500 COM object")
+        owner = SimpleNamespace(handle=handle, valid=True)
+        with patch("devices.apx_analyzer.apx_session_health",
+                   return_value=("healthy", "9.2", handle)), \
+             patch("devices.apx_analyzer._apx_process_count", return_value=1), \
+             patch.object(APX_SESSION_OWNER, "snapshot", return_value=owner):
+            self.assertEqual(validate_registered_apx_session(registry), (True, ""))
+
+        mismatched_registry = InstrumentRegistry()
+        mismatched_registry.publish("audio_analyzer", object(), identity="APx500 COM object")
+        with patch("devices.apx_analyzer.apx_session_health",
+                   return_value=("healthy", "9.2", handle)), \
+             patch("devices.apx_analyzer._apx_process_count", return_value=1), \
+             patch.object(APX_SESSION_OWNER, "snapshot", return_value=owner):
+            ok, reason = validate_registered_apx_session(mismatched_registry)
+        self.assertFalse(ok)
+        self.assertIn("not the healthy session", reason)
+
+    def test_apx_precheck_skips_blocking_api_probe_when_process_is_absent(self):
+        from devices.apx_analyzer import APX_SESSION_OWNER, validate_registered_apx_session
+        from devices.instrument_registry import InstrumentRegistry
+
+        registry = InstrumentRegistry()
+        handle = object()
+        registry.publish("audio_analyzer", handle, identity="APx500 COM object")
+        owner = SimpleNamespace(handle=handle, valid=True, generation=7)
+        with patch.object(APX_SESSION_OWNER, "snapshot", return_value=owner), \
+             patch("devices.apx_analyzer._apx_process_count", return_value=0), \
+             patch("devices.apx_analyzer.apx_session_health") as health, \
+             patch.object(APX_SESSION_OWNER, "invalidate_current", return_value=True) as invalidate:
+            ready, reason = validate_registered_apx_session(registry)
+
+        self.assertFalse(ready)
+        self.assertIn("not running", reason)
+        health.assert_not_called()
+        invalidate.assert_called_once_with(
+            handle,
+            "APx process is not running during startup readiness validation",
+            expected_generation=7,
+        )
 
     def test_startup_sync_failure_gates_sequence_and_success_allows_it(self):
         for screen_type in self.SCREENS:
             with self.subTest(screen=screen_type.__name__):
                 screen = self._startup_screen()
-                with patch.object(dmm_reader, "ensure_dmm_connected", return_value=True), \
+                with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=True), \
                      patch.object(STM32RelayController, "prepare_and_sync",
                                   side_effect=lambda **_kwargs:
                                       screen._events.append("ISTJ SYNC") or "CONTROLLER_UNAVAILABLE"), \
                      patch.object(STM32RelayController, "set_default_states") as reset:
                     ready, error = self._prepare_startup(screen_type, screen)
                     self.assertFalse(ready)
-                    self.assertEqual(error, "Microcontroller connection failed. Test was not started.")
+                    self.assertIn("ISTJ Controller", error)
                     self.assertLess(screen._events.index("PSU OUTP? CH3"), screen._events.index("ISTJ SYNC"))
                     reset.assert_not_called()
 
@@ -87,11 +243,15 @@ class StartupAndRecoveryTests(unittest.TestCase):
                     test_running=False, start_btn=button, abort_btn=button,
                     back_btn=button, log_signal=SimpleNamespace(emit=MagicMock()),
                 )
-                screen_type._on_startup_prepared(gated_screen, False, error)
+                module = (single_test_interface if screen_type is single_test_interface.SingleTestScreen
+                          else full_test_screen)
+                with patch.object(module, "show_startup_failure_dialog") as dialog:
+                    screen_type._on_startup_prepared(gated_screen, False, error)
+                dialog.assert_called_once_with(gated_screen)
                 self.assertFalse(hasattr(gated_screen, "init_thread"))
 
                 screen = self._startup_screen()
-                with patch.object(dmm_reader, "ensure_dmm_connected", return_value=True), \
+                with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=True), \
                      patch.object(STM32RelayController, "prepare_and_sync",
                                   side_effect=lambda **_kwargs:
                                       screen._events.append("ISTJ SYNC") or "SYNC_CONFIRMED"):
@@ -101,14 +261,16 @@ class StartupAndRecoveryTests(unittest.TestCase):
 
     def test_full_test_ch3_setup_failure_stops_before_sync_and_test_handoff(self):
         screen = self._startup_screen()
-        screen._ensure_startup_ch3 = MagicMock(return_value=False)
-        with patch.object(dmm_reader, "ensure_dmm_connected", return_value=True), \
+        screen.psu_inst.query.side_effect = lambda command: (
+            "RIGOL,DP832,PSU0001,1.0" if command == "*IDN?"
+            else "UNKNOWN" if command == "OUTP? CH3" else ""
+        )
+        with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=True), \
              patch.object(STM32RelayController, "prepare_and_sync") as sync:
             ready, error = self._prepare_startup(full_test_screen.FullTestScreen, screen)
 
         self.assertFalse(ready)
-        self.assertIn("PSU setup writes", error)
-        self.assertIn("CH3 readiness", error)
+        self.assertIn("PSU", error)
         sync.assert_not_called()
 
         button = lambda: SimpleNamespace(setEnabled=MagicMock())
@@ -118,7 +280,9 @@ class StartupAndRecoveryTests(unittest.TestCase):
             log_signal=SimpleNamespace(emit=MagicMock()),
             _launch_initialization_timed=MagicMock(),
         )
-        full_test_screen.FullTestScreen._on_startup_prepared(gated_screen, ready, error)
+        with patch.object(full_test_screen, "show_startup_failure_dialog") as dialog:
+            full_test_screen.FullTestScreen._on_startup_prepared(gated_screen, ready, error)
+        dialog.assert_called_once_with(gated_screen)
         gated_screen._launch_initialization_timed.assert_not_called()
         self.assertFalse(hasattr(gated_screen, "init_thread"))
         self.assertFalse(hasattr(gated_screen, "psu_thread"))
@@ -138,7 +302,7 @@ class StartupAndRecoveryTests(unittest.TestCase):
                     return ""
 
                 screen.psu_inst.query.side_effect = query
-                with patch.object(dmm_reader, "ensure_dmm_connected", return_value=True), \
+                with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=True), \
                      patch.object(STM32RelayController, "prepare_and_sync",
                                   return_value="SYNC_CONFIRMED") as sync:
                     ready, error = self._prepare_startup(
@@ -164,7 +328,7 @@ class StartupAndRecoveryTests(unittest.TestCase):
             start = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
                          and n.name == "start_test")
             self.assertFalse(any(
-                isinstance(n, ast.Attribute) and n.attr == "ensure_dmm_connected"
+                isinstance(n, ast.Attribute) and n.attr == "validate_dmm_for_startup"
                 for n in ast.walk(start)
             ))
             worker = module.StartupPreparationThread
@@ -229,7 +393,7 @@ class StartupAndRecoveryTests(unittest.TestCase):
                 screen.psu_inst.query.side_effect = lambda _command: (
                     screen.abort_event.set() or "RIGOL,DP832,PSU0001,1.0"
                 )
-                with patch.object(dmm_reader, "ensure_dmm_connected") as dmm, \
+                with patch.object(dmm_reader, "validate_dmm_for_startup") as dmm, \
                      patch.object(STM32RelayController, "prepare_and_sync") as relay:
                     ready, error = self._prepare_startup(screen_type, screen)
                 self.assertFalse(ready)
@@ -237,7 +401,7 @@ class StartupAndRecoveryTests(unittest.TestCase):
                 dmm.assert_not_called()
                 relay.assert_not_called()
 
-    def test_wrong_responsive_psu_is_closed_before_fresh_discovery(self):
+    def test_wrong_responsive_psu_is_preserved_when_precheck_fails(self):
         for screen_type in self.SCREENS:
             with self.subTest(screen=screen_type.__name__):
                 screen = self._startup_screen()
@@ -250,16 +414,17 @@ class StartupAndRecoveryTests(unittest.TestCase):
                     "RIGOL,DP832,PSU0002,1.0" if command == "*IDN?" else "1"
                 )
                 screen.find_psu.return_value = fresh
-                with patch.object(dmm_reader, "ensure_dmm_connected", return_value=True), \
+                with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=True), \
                      patch.object(STM32RelayController, "prepare_and_sync",
                                   return_value="SYNC_CONFIRMED"):
                     ready, error = self._prepare_startup(screen_type, screen)
-                self.assertTrue(ready, error)
-                stale.close.assert_called_once()
-                screen.find_psu.assert_called_once()
-                self.assertIs(screen.psu_inst, fresh)
+                self.assertFalse(ready)
+                stale.close.assert_not_called()
+                screen.find_psu.assert_not_called()
+                self.assertIs(screen.psu_inst, stale)
+                fresh.close.assert_not_called()
 
-    def test_wrong_responsive_scope_is_closed_before_fresh_discovery(self):
+    def test_wrong_responsive_scope_is_preserved_when_precheck_fails(self):
         for module, screen_type in (
             (single_test_interface, single_test_interface.SingleTestScreen),
             (full_test_screen, full_test_screen.FullTestScreen),
@@ -273,15 +438,165 @@ class StartupAndRecoveryTests(unittest.TestCase):
                 replacement.discover_and_connect.return_value = True
                 replacement.instrument.query.return_value = "TEKTRONIX,TBS,5678,1.0"
                 with patch("devices.oscilloscope_connection.OscilloscopeConnection",
-                           return_value=replacement), \
-                     patch.object(dmm_reader, "ensure_dmm_connected", return_value=True), \
+                           return_value=replacement) as scope_factory, \
+                     patch.object(dmm_reader, "validate_dmm_for_startup", return_value=True), \
                      patch.object(STM32RelayController, "prepare_and_sync",
                                   return_value="SYNC_CONFIRMED"):
                     ready, error = self._prepare_startup(screen_type, screen)
+                self.assertFalse(ready)
+                stale.close_instrument_only.assert_not_called()
+                replacement.discover_and_connect.assert_not_called()
+                scope_factory.assert_not_called()
+                self.assertIs(screen.osc_conn, stale)
+
+    def test_dmm_precheck_uses_registry_handle_and_preserves_failed_session(self):
+        old_cache = MagicMock(name="old DMM cache")
+        old_owner_handle = MagicMock(name="old owner DMM")
+        dmm = MagicMock(name="registry DMM")
+        dmm.timeout = 5000
+        dmm.query.return_value = "RIGOL TECHNOLOGIES,DM3068,SN-42,1.0"
+        manager = object()
+        registry = InstrumentRegistry()
+        registry.publish(
+            "dmm", dmm, resource_name="USB::DMM", identity=dmm.query.return_value,
+            resource_manager=manager, io_lock=dmm_reader._dmm_lock,
+        )
+        owner = SimpleNamespace(dmm_connection=old_owner_handle)
+        screen = SimpleNamespace(instrument_registry=registry, psu_owner=owner)
+        before = registry.get("dmm")
+
+        with patch.object(dmm_reader, "_dmm", old_cache), patch.object(
+                dmm_reader, "_rm", object()):
+            self.assertTrue(dmm_reader.validate_dmm_for_startup(screen))
+            self.assertIs(dmm_reader._dmm, dmm)
+            self.assertIs(dmm_reader._rm, manager)
+
+        self.assertEqual(registry.get("dmm"), before)
+        self.assertIs(owner.dmm_connection, dmm)
+        self.assertEqual(dmm.timeout, 5000)
+        dmm.close.assert_not_called()
+
+        failed_handle = MagicMock(name="failed published DMM")
+        failed_handle.timeout = 5000
+        failed_handle.query.side_effect = OSError("USB read failed")
+        failed_registry = InstrumentRegistry()
+        failed_registry.publish(
+            "dmm", failed_handle, resource_name="USB::DMM",
+            identity="RIGOL TECHNOLOGIES,DM3068,SN-43,1.0",
+            io_lock=dmm_reader._dmm_lock,
+        )
+        retained_owner = SimpleNamespace(dmm_connection=old_owner_handle)
+        failed_screen = SimpleNamespace(
+            instrument_registry=failed_registry, psu_owner=retained_owner,
+        )
+        failed_before = failed_registry.get("dmm")
+        with patch.object(dmm_reader, "_dmm", old_cache):
+            self.assertFalse(dmm_reader.validate_dmm_for_startup(failed_screen))
+            self.assertIs(dmm_reader._dmm, old_cache)
+        self.assertEqual(failed_registry.get("dmm"), failed_before)
+        self.assertIs(retained_owner.dmm_connection, old_owner_handle)
+        failed_handle.close.assert_not_called()
+
+    def test_single_and_full_prechecks_use_registry_scope_instead_of_cached_wrapper(self):
+        for screen_type in self.SCREENS:
+            with self.subTest(screen=screen_type.__name__):
+                screen = self._startup_screen()
+                cached_wrapper = screen.osc_conn
+                cached_instrument = cached_wrapper.instrument
+                registry_scope = MagicMock(name="registry scope")
+                registry_scope.timeout = 4000
+                registry_scope.query.return_value = "TEKTRONIX,MSO58,SCOPE-42,1.0"
+                dmm = MagicMock(name="registry DMM")
+                dmm.timeout = 3000
+                dmm.query.return_value = "RIGOL TECHNOLOGIES,DM3068,DMM-42,1.0"
+                registry = InstrumentRegistry()
+                registry.publish(
+                    "dmm", dmm, resource_name="USB::DMM",
+                    identity=dmm.query.return_value,
+                    io_lock=dmm_reader._dmm_lock,
+                )
+                registry.publish(
+                    "oscilloscope", registry_scope, resource_name="USB::SCOPE",
+                    identity=registry_scope.query.return_value,
+                )
+                screen.instrument_registry = registry
+                apx_ready = (True, "")
+                with patch.object(dmm_reader, "_dmm", None), \
+                     patch.object(dmm_reader, "_rm", None), \
+                     patch("devices.apx_analyzer.validate_registered_apx_session",
+                           return_value=apx_ready), \
+                     patch.object(STM32RelayController, "prepare_and_sync",
+                                  return_value="SYNC_CONFIRMED"):
+                    ready, error = screen_type._prepare_startup_hardware(screen)
+
                 self.assertTrue(ready, error)
-                stale.close_instrument_only.assert_called_once()
-                replacement.discover_and_connect.assert_called_once()
-                self.assertIs(screen.osc_conn, replacement)
+                self.assertIs(screen.osc_conn.instrument, registry_scope)
+                self.assertIs(registry.get("oscilloscope").handle, registry_scope)
+                self.assertEqual(registry_scope.timeout, 4000)
+                registry_scope.query.assert_called_once_with("*IDN?")
+                cached_instrument.query.assert_not_called()
+                cached_instrument.close.assert_not_called()
+
+    def test_scope_precheck_transport_failure_keeps_registry_and_cached_instances(self):
+        from devices.oscilloscope_connection import validate_oscilloscope_for_startup
+
+        current_scope = MagicMock(name="registry scope")
+        current_scope.timeout = 4500
+        current_scope.query.side_effect = OSError("USB read failed")
+        cached_scope = MagicMock(name="cached scope")
+        cached_wrapper = SimpleNamespace(instrument=cached_scope)
+        registry = InstrumentRegistry()
+        registry.publish(
+            "oscilloscope", current_scope, resource_name="USB::SCOPE",
+            identity="TEKTRONIX,MSO58,SCOPE-55,1.0",
+        )
+        before = registry.get("oscilloscope")
+        screen = SimpleNamespace(
+            instrument_registry=registry, osc_conn=cached_wrapper, psu_owner=None,
+        )
+
+        self.assertFalse(validate_oscilloscope_for_startup(screen))
+
+        self.assertIs(screen.osc_conn, cached_wrapper)
+        self.assertEqual(registry.get("oscilloscope"), before)
+        self.assertEqual(current_scope.timeout, 4500)
+        current_scope.close.assert_not_called()
+        cached_scope.query.assert_not_called()
+
+    def test_releasing_test_scope_preserves_registry_owned_instrument(self):
+        from devices.oscilloscope_connection import release_test_oscilloscope
+
+        shared_scope = MagicMock(name="shared scope")
+        registry = InstrumentRegistry()
+        registry.publish(
+            "oscilloscope", shared_scope, resource_name="USB::SCOPE",
+            identity="TEKTRONIX,MSO58,SCOPE-55,1.0",
+        )
+        wrapper = MagicMock(instrument=shared_scope)
+        screen = SimpleNamespace(
+            instrument_registry=registry, psu_owner=None, osc_conn=wrapper,
+        )
+
+        release_test_oscilloscope(screen)
+
+        self.assertIsNone(screen.osc_conn)
+        self.assertIs(registry.get("oscilloscope").handle, shared_scope)
+        wrapper.close_instrument_only.assert_not_called()
+        shared_scope.close.assert_not_called()
+
+    def test_releasing_test_scope_closes_unpublished_local_instrument(self):
+        from devices.oscilloscope_connection import release_test_oscilloscope
+
+        local_scope = MagicMock(name="local scope")
+        wrapper = MagicMock(instrument=local_scope)
+        screen = SimpleNamespace(
+            instrument_registry=None, psu_owner=None, osc_conn=wrapper,
+        )
+
+        release_test_oscilloscope(screen)
+
+        self.assertIsNone(screen.osc_conn)
+        wrapper.close_instrument_only.assert_called_once_with()
 
     def test_calibration_reject_restores_controls_without_initialization(self):
         for module, screen_type in (

@@ -111,7 +111,8 @@ class TestScreenChannelLifecycleTests(unittest.TestCase):
                         worker.run()
 
                 expected = [
-                    "STOP MONITOR", ":OUTP CH1,OFF", ":OUTP CH2,OFF",
+                    "STOP MONITOR", ":OUTP CH1,OFF", "SOUR1:CURR:PROT:STAT OFF",
+                    ":OUTP CH2,OFF", "SOUR2:CURR:PROT:STAT OFF",
                     "APX OFF",
                     "RELAY RESET",
                 ]
@@ -354,8 +355,7 @@ class TestScreenChannelLifecycleTests(unittest.TestCase):
 
     def test_back_remains_blocked_during_execution_and_active_cleanup(self):
         for module, screen_type in self.CASES:
-            # Rejecting the Back-specific prompt leaves the running test alone;
-            # during an in-flight exit a second Back click is ignored.
+            # The Back warning is informational; only the Abort button may stop the test.
             with self.subTest(screen=screen_type.__name__, stage="execution"):
                 screen = SimpleNamespace(
                     test_running=True,
@@ -364,12 +364,12 @@ class TestScreenChannelLifecycleTests(unittest.TestCase):
                     _begin_pending_exit=MagicMock(),
                     abort_test=MagicMock(),
                 )
-                with patch.object(module.QMessageBox, "question", return_value=module.QMessageBox.No) as prompt:
+                with patch.object(module.QMessageBox, "warning") as prompt:
                     screen_type.on_back_clicked(screen)
                 prompt.assert_called_once_with(
                     screen, "Test Running",
-                    "A test is currently running. Going back will abort the test. Do you want to continue?",
-                    module.QMessageBox.Yes | module.QMessageBox.No, module.QMessageBox.No,
+                    "A test is currently running. Complete or abort the test to close the application.",
+                    module.QMessageBox.Ok,
                 )
                 screen.abort_test.assert_not_called()
                 screen._begin_pending_exit.assert_not_called()
@@ -385,74 +385,26 @@ class TestScreenChannelLifecycleTests(unittest.TestCase):
                 screen_type.on_back_clicked(screen)
                 self.assertTrue(screen._exit_pending)
 
-    def test_back_yes_navigates_immediately_and_cleanup_does_not_navigate_again(self):
+    def test_back_while_test_is_running_only_shows_the_blocking_warning(self):
         for module, screen_type in self.CASES:
             with self.subTest(screen=screen_type.__name__):
                 screen = SimpleNamespace(
-                    test_running=True, _abort_request_in_progress=False,
-                    _abort_confirmation_open=False, _exit_pending=False,
-                    _completion_cleanup_thread=None, _disconnect_cleanup_thread=None,
-                    _abort_pending_event=threading.Event(), abort_event=threading.Event(),
-                    operator_event=threading.Event(), _popup_busy=False,
-                    _popup_queue_lock=threading.RLock(), _popup_queue=["pending"],
-                    _reconnect_generation=0, _psu_shutdown_in_progress=False,
-                    _hide_popups_for_abort=MagicMock(return_value=[]),
-                    _cancel_inspection_pause=MagicMock(),
-                    _force_close_all_dialogs=MagicMock(),
-                    _launch_abort_wait_coordinator=MagicMock(),
-                    _trigger_queue_signal=SimpleNamespace(emit=MagicMock()),
-                    log_signal=SimpleNamespace(emit=MagicMock()),
-                    start_btn=MagicMock(), abort_btn=MagicMock(), back_btn=MagicMock(),
-                    previous_screen=None,
-                    return_to_test_selection=SimpleNamespace(emit=MagicMock()),
+                    test_running=True,
+                    _abort_request_in_progress=False,
+                    _abort_confirmation_open=False,
+                    _exit_pending=False,
+                    abort_test=MagicMock(),
+                    _begin_pending_exit=MagicMock(),
                 )
-                screen.abort_test = MethodType(screen_type.abort_test, screen)
-                app = SimpleNamespace(
-                    current_screen=screen,
-                    show_test_selection=MagicMock(),
+                with patch.object(module.QMessageBox, "warning") as prompt:
+                    screen_type.on_back_clicked(screen)
+                prompt.assert_called_once_with(
+                    screen, "Test Running",
+                    "A test is currently running. Complete or abort the test to close the application.",
+                    module.QMessageBox.Ok,
                 )
-                with patch.object(module.QMessageBox, "question", return_value=module.QMessageBox.Yes), \
-                     patch.object(module, "AbortTestConfirmationPopup") as abort_prompt, \
-                     patch.object(module.QApplication, "instance", return_value=app):
-                    screen_type.on_back_clicked(screen)
-                    # Repeated Back during cleanup cannot navigate twice.
-                    screen_type.on_back_clicked(screen)
-
-                abort_prompt.assert_not_called()
-                self.assertTrue(screen.abort_event.is_set())
-                self.assertTrue(screen._abort_request_in_progress)
-                self.assertFalse(screen._back_navigation_after_abort)
-                self.assertTrue(screen._terminal_back_navigation_emitted)
-                app.show_test_selection.assert_called_once_with(source_screen=screen)
-                screen._launch_abort_wait_coordinator.assert_called_once_with()
-
-                def finished_screen(cleanup_ok):
-                    return SimpleNamespace(
-                        _abort_report_request=None, _abort_discard_pending=False,
-                        _popup_queue_lock=threading.RLock(), _popup_queue=[],
-                        _popup_busy=False, _abort_psu_off_results={1: cleanup_ok, 2: cleanup_ok},
-                        _abort_apx_shutdown_ok=cleanup_ok,
-                        _abort_relay_reset_result="success" if cleanup_ok else "failed",
-                        _abort_worker=SimpleNamespace(error=None), _exit_pending=False,
-                        _back_navigation_after_abort=False,
-                        _exit_finalized=MagicMock(), _on_exit_finalized=MagicMock(),
-                        _abort_request_in_progress=True,
-                        start_btn=MagicMock(), abort_btn=MagicMock(), back_btn=MagicMock(),
-                        log_signal=SimpleNamespace(emit=MagicMock()),
-                        logs_history=[], log_text=MagicMock(),
-                    )
-
-                successful = finished_screen(True)
-                with redirect_stdout(StringIO()):
-                    screen_type._on_abort_finished(successful)
-                successful._on_exit_finalized.assert_not_called()
-                self.assertFalse(successful._back_navigation_after_abort)
-
-                failed = finished_screen(False)
-                with redirect_stdout(StringIO()):
-                    screen_type._on_abort_finished(failed)
-                failed._on_exit_finalized.assert_not_called()
-                self.assertFalse(failed._back_navigation_after_abort)
+                screen.abort_test.assert_not_called()
+                screen._begin_pending_exit.assert_not_called()
 
     def test_start_test_has_no_screen_level_relay_reset_and_preserves_ch3(self):
         for module, screen_type in self.CASES:
@@ -478,8 +430,12 @@ class TestScreenChannelLifecycleTests(unittest.TestCase):
                 prepare = next(node for node in cls.body if isinstance(node, ast.FunctionDef)
                                and node.name == "_prepare_startup_hardware")
                 prepare_calls = [node for node in ast.walk(prepare) if isinstance(node, ast.Call)]
-                for operation in ("find_psu", "ensure_dmm_connected", "discover_and_connect"):
-                    self.assertTrue(any(
+                self.assertTrue(any(
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "validate_dmm_for_startup" for node in prepare_calls
+                ))
+                for operation in ("find_psu", "discover_and_connect", "ensure_dmm_connected"):
+                    self.assertFalse(any(
                         isinstance(node.func, ast.Attribute)
                         and node.func.attr == operation for node in prepare_calls
                     ), operation)
@@ -977,6 +933,50 @@ class TestScreenChannelLifecycleTests(unittest.TestCase):
         worker_type.assert_not_called()
         screen._safe_shutdown_all_psu_channels.assert_not_called()
         critical.assert_called_once()
+
+    def test_running_full_test_disconnect_only_shows_ok_warning(self):
+        module = full_test_screen
+        screen = SimpleNamespace(
+            _abort_request_in_progress=False,
+            _abort_confirmation_open=False,
+            test_running=True,
+        )
+        app = SimpleNamespace(
+            _request_psu_disconnect=MagicMock(side_effect=AssertionError("must not disconnect while running")),
+        )
+        with patch.object(module.QApplication, "instance", return_value=app), \
+             patch.object(module.QMessageBox, "warning") as warning:
+            module.FullTestScreen.disconnect_and_return(screen)
+
+        warning.assert_called_once_with(
+            screen,
+            "Test Running",
+            "A test is currently running. Please complete the test or abort the test to return to the connection screen.",
+            module.QMessageBox.Ok,
+        )
+        app._request_psu_disconnect.assert_not_called()
+
+    def test_full_test_disconnect_is_available_after_abort_finishes(self):
+        module = full_test_screen
+        screen = SimpleNamespace(
+            _abort_request_in_progress=False,
+            _abort_confirmation_open=False,
+            test_running=False,
+            _disconnect_cleanup_thread=None,
+            start_btn=MagicMock(),
+            abort_btn=MagicMock(),
+            back_btn=MagicMock(),
+            _on_explicit_disconnect_finished=MagicMock(),
+        )
+        app = SimpleNamespace(_request_psu_disconnect=MagicMock(return_value=True))
+        with patch.object(module.QApplication, "instance", return_value=app), \
+             patch.object(module.QMessageBox, "warning") as warning:
+            module.FullTestScreen.disconnect_and_return(screen)
+
+        warning.assert_not_called()
+        app._request_psu_disconnect.assert_called_once_with(
+            screen, screen._on_explicit_disconnect_finished,
+        )
 
 
 if __name__ == "__main__":

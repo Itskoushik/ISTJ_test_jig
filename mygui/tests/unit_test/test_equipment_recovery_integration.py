@@ -2,6 +2,8 @@
 
 import threading
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -21,6 +23,7 @@ class EquipmentRecoveryIntegrationTests(unittest.TestCase):
     def test_equipment_relay_acknowledgements_use_shared_tracker(self):
         from core import relay_hooks
 
+        relay_hooks.remove_relay_hooks()
         original = STM32RelayController.send_with_retry_self_test
         worker = SelfTestWorker("Microcontroller", False, [], [], monitor=None)
         try:
@@ -42,6 +45,7 @@ class EquipmentRecoveryIntegrationTests(unittest.TestCase):
     def test_failed_equipment_relay_is_not_recorded(self):
         from core import relay_hooks
 
+        relay_hooks.remove_relay_hooks()
         original = STM32RelayController.send_with_retry_self_test
         worker = SelfTestWorker("Microcontroller", False, [], [], monitor=None)
         try:
@@ -111,7 +115,7 @@ class EquipmentRecoveryIntegrationTests(unittest.TestCase):
     def test_istj_adapter_accepts_already_synced_and_keeps_abort_clear(self):
         worker = SelfTestWorker("Microcontroller", False, [], [], monitor=None)
         with patch.object(
-            STM32RelayController, "recover_and_sync_once", return_value="ALREADY_SYNCED"
+            STM32RelayController, "recover_and_sync_once", return_value="SYNC_CONFIRMED"
         ) as recover:
             self.assertEqual(worker._recover_istj_after_retry("set_j23_on"), "retry")
         recover.assert_called_once_with(worker, abort_event=worker.abort_event)
@@ -126,6 +130,22 @@ class EquipmentRecoveryIntegrationTests(unittest.TestCase):
                 worker._recover_istj_after_retry("set_j23_on"), "recovery_failed"
             )
         self.assertFalse(worker.abort_event.is_set())
+
+    def test_istj_recovery_uses_sync_response_as_readiness(self):
+        readiness = {
+            "status": "SYNC_CONFIRMED",
+            "port": "COM11",
+            "error": "",
+        }
+        with patch.object(
+            STM32RelayController, "prepare_and_sync", return_value=readiness,
+        ) as prepare, patch("core.stm32_commands.time.sleep"):
+            result = STM32RelayController._recover_and_sync_polling(
+                readiness_timeout=0, poll_interval=0,
+            )
+
+        self.assertEqual(result, "SYNC_CONFIRMED")
+        self.assertNotIn("resync_on_empty", prepare.call_args.kwargs)
 
     def test_istj_unavailable_with_healthy_psu_does_not_reconnect_psu(self):
         worker = SelfTestWorker("Microcontroller", False, [], [], monitor=None)
@@ -157,12 +177,66 @@ class EquipmentRecoveryIntegrationTests(unittest.TestCase):
             worker, "_inspect_equipment_psu_for_relay_recovery",
             return_value=(True, "OFF", "OFF"),
         ), patch.object(
-            STM32RelayController, "recover_and_sync_once", return_value="ALREADY_SYNCED"
+            STM32RelayController, "recover_and_sync_once", return_value="SYNC_CONFIRMED"
         ) as sync:
             self.assertEqual(worker._recover_relay_failure("set_j51_off"), "retry")
         sync.assert_called_once_with(worker, abort_event=worker.abort_event)
         self.assertEqual(events[-1], ("restore",))
         self.assertTrue(worker._relay_recovery_pending_current_command)
+
+    def test_equipment_ch3_recovery_arms_ocp_before_output_and_verifies_on(self):
+        worker = SelfTestWorker("Microcontroller", False, [], [], monitor=None)
+        events = []
+        states = iter(("OFF", "ON"))
+        worker._equipment_psu_transaction = lambda operation, **_kwargs: operation(
+            SimpleNamespace(
+                write=lambda command: events.append(command),
+                query=lambda command: events.append(command) or next(states),
+            )
+        )
+
+        worker._enable_equipment_ch3()
+
+        self.assertLess(events.index("SOUR3:CURR:PROT 1.2"), events.index(":OUTP CH3,ON"))
+        self.assertLess(events.index("SOUR3:CURR:PROT:STAT ON"), events.index(":OUTP CH3,ON"))
+        self.assertLess(events.index("SOUR3:CURR:PROT:CLE"), events.index(":OUTP CH3,ON"))
+        self.assertEqual(events[-1], ":OUTP? CH3")
+
+    def test_equipment_ch3_already_on_still_rearms_ocp(self):
+        worker = SelfTestWorker("Microcontroller", False, [], [], monitor=None)
+        events = []
+        worker._equipment_psu_transaction = lambda operation, **_kwargs: operation(
+            SimpleNamespace(
+                write=lambda command: events.append(command),
+                query=lambda command: events.append(command) or "ON",
+            )
+        )
+
+        worker._enable_equipment_ch3()
+
+        self.assertIn("SOUR3:CURR:PROT 1.2", events)
+        self.assertIn("SOUR3:CURR:PROT:STAT ON", events)
+        self.assertNotIn("SOUR3:VOLT 5.0", events)
+        self.assertNotIn(":OUTP CH3,ON", events)
+
+    def test_equipment_ch1_restoration_arms_ocp_before_output(self):
+        worker = SelfTestWorker("Microcontroller", False, [], [], monitor=None)
+        worker._relay_recovery_pending_current_command = True
+        worker._pending_ch1_restore_after_relay = True
+        events = []
+        worker._equipment_psu_transaction = lambda operation, **_kwargs: operation(
+            SimpleNamespace(
+                write=lambda command: events.append(command),
+                query=lambda command: events.append(command) or "ON",
+            )
+        )
+
+        self.assertTrue(worker._finish_recovered_relay_operation())
+
+        self.assertLess(events.index("SOUR1:CURR:PROT 2.8"), events.index(":OUTP CH1,ON"))
+        self.assertLess(events.index("SOUR1:CURR:PROT:STAT ON"), events.index(":OUTP CH1,ON"))
+        self.assertLess(events.index("SOUR1:CURR:PROT:CLE"), events.index(":OUTP CH1,ON"))
+        self.assertEqual(events[-1], ":OUTP? CH1")
 
     def test_unacknowledged_equipment_relay_does_not_become_success(self):
         worker = SelfTestWorker("Microcontroller", False, [], [], monitor=None)
@@ -239,12 +313,18 @@ class EquipmentRecoveryIntegrationTests(unittest.TestCase):
             _remove_dead_listener=Mock(), _start=Mock(),
         )
         worker = SelfTestWorker("Oscilloscope", False, [], [], monitor=monitor)
+        messages = []
+        worker.log_signal.connect(lambda message, _error: messages.append(message))
         worker.osc_conn = SimpleNamespace(
             instrument=handle, resource_string="USB::TEK::INSTR",
             rm=session.resource_manager, get_identification=lambda: None,
         )
+        terminal = StringIO()
         with patch.object(worker, "_handback_dmm"):
-            worker._handback_oscilloscope()
+            with redirect_stdout(terminal):
+                worker._handback_oscilloscope()
+        self.assertFalse(any("Oscilloscope handle returned" in message for message in messages))
+        self.assertIn("[HANDBACK] Oscilloscope handle returned to DeviceMonitor ✓", terminal.getvalue())
         registry.publish.assert_called_once_with(
             "oscilloscope", handle,
             resource_name="USB::TEK::INSTR", identity=session.identity,
@@ -272,15 +352,20 @@ class EquipmentRecoveryIntegrationTests(unittest.TestCase):
         messages = []
         worker.log_signal.connect(lambda message, _error: messages.append(message))
         try:
+            terminal = StringIO()
             with patch("devices.device_listeners.DMMListener", return_value=object()) as listener:
-                worker._handback_dmm()
-                worker._handback_dmm()  # completion resume can invoke the handback hook again
+                with redirect_stdout(terminal):
+                    worker._handback_dmm()
+                    worker._handback_dmm()  # completion resume can invoke the handback hook again
             monitor._remove_dead_listener.assert_called_once_with(DeviceType.DMM)
             monitor._start.assert_called_once()
             listener.assert_called_once_with(instrument)
             instrument.write.assert_called_once_with("*CLS")
             instrument.query.assert_called_once_with("*IDN?")
-            self.assertEqual(sum("DMM handle returned" in message for message in messages), 1)
+            self.assertFalse(any("DMM handle returned" in message for message in messages))
+            self.assertEqual(
+                terminal.getvalue().count("[HANDBACK] DMM handle returned to DeviceMonitor ✓"), 1,
+            )
         finally:
             dmm_reader._dmm = original_dmm
 

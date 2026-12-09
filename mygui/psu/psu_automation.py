@@ -662,6 +662,7 @@ class PSUAutomation:
             raise ValueError(f"Invalid PSU channel: {channel}")
         if not self.psu_inst:
             raise RuntimeError("PSU is not connected")
+        ocp_limit = round(float(current) + 0.2, 3)
         with self._configuration_lock:
             self.psu_send_command("*CLS")
             time.sleep(0.1)
@@ -671,6 +672,8 @@ class PSUAutomation:
             time.sleep(0.05)
             self.psu_send_command(f"SOUR{channel}:CURR {current}")
             time.sleep(0.05)
+            self.psu_send_command(f"SOUR{channel}:CURR:PROT {ocp_limit}")
+            self.psu_send_command(f"SOUR{channel}:CURR:PROT:STAT ON")
             if self.host.is_aborted():
                 from core.test_abort import TestAbortRequested
                 raise TestAbortRequested()
@@ -1080,6 +1083,8 @@ class PSUAutomation:
                         time.sleep(0.05)
                         self.psu_inst.write(":SOUR3:VOLT 5.0")
                         self.psu_inst.write(":SOUR3:CURR 1.0")
+                        self.psu_inst.write(":SOUR3:CURR:PROT 1.2")
+                        self.psu_inst.write(":SOUR3:CURR:PROT:STAT ON")
                         self.psu_inst.write(":OUTP CH3,ON")
                         time.sleep(0.1)
                         state = self.psu_inst.query(":OUTP? CH3").strip().upper()

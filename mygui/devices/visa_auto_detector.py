@@ -93,6 +93,8 @@ def scan_all_instruments(log, skip_resources: set = None):
     devices = {
         "dmm": None,
         "oscilloscope": None,
+        "dmm_identity": None,
+        "oscilloscope_identity": None,
         "power": None,
         "_resource_manager": rm,
     }
@@ -103,20 +105,6 @@ def scan_all_instruments(log, skip_resources: set = None):
         inst = None
         try:
             inst = rm.open_resource(res, timeout=3000)
-            resource_upper = res.upper()
-            if (resource_upper.startswith("USB")
-                    and "0X1AB1" in resource_upper
-                    and "0X0C94" in resource_upper):
-                try:
-                    inst.write("*CLS")
-                except Exception as exc:
-                    try:
-                        inst.close()
-                    except Exception:
-                        pass
-                    log(f"DMM validation failed at {res}: *CLS failed: {exc}", True)
-                    continue
-
             # Tektronix scopes reject '\n' termination — let VISA use defaults
             try:
                 idn = inst.query("*IDN?").strip()
@@ -135,6 +123,7 @@ def scan_all_instruments(log, skip_resources: set = None):
 
             if dtype == "dmm" and not devices["dmm"]:
                 devices["dmm"] = inst
+                devices["dmm_identity"] = idn
                 log("──────── DMM Details ────────", False)
                 log(f"DMM detected at {res} ✓", False)
                 log(f"  Manufacturer: {manufacturer}", False)
@@ -145,6 +134,7 @@ def scan_all_instruments(log, skip_resources: set = None):
 
             elif dtype == "oscilloscope" and not devices["oscilloscope"]:
                 devices["oscilloscope"] = inst
+                devices["oscilloscope_identity"] = idn
                 log("──────── Oscilloscope Details ────────", False)
                 log(f"Oscilloscope detected at {res} ✓", False)
                 log(f"  Manufacturer: {manufacturer}", False)
@@ -163,5 +153,11 @@ def scan_all_instruments(log, skip_resources: set = None):
 
         except Exception as e:
             log(f"  Could not query {res}: {e}", True)
+            if inst is not None and inst not in (
+                    devices["dmm"], devices["oscilloscope"], devices["power"]):
+                try:
+                    inst.close()
+                except Exception:
+                    pass
 
     return devices

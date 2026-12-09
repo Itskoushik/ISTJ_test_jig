@@ -97,7 +97,7 @@ class SingleTestCH3LifecycleTests(unittest.TestCase):
         )
         istj_sync_segment = ast.get_source_segment(source, istj_sync)
         self.assertIn("STM32RelayController.sync()", istj_sync_segment)
-        self.assertIn("_last_sync_rx_empty", istj_sync_segment)
+        self.assertNotIn("_last_sync_rx_empty", istj_sync_segment)
         self.assertNotIn("get_device_info", istj_sync_segment)
         self.assertNotIn("wait_until_ready", istj_sync_segment)
 
@@ -142,48 +142,50 @@ class SingleTestCH3LifecycleTests(unittest.TestCase):
         screen._psu_transaction = single.SingleTestScreen._psu_transaction.__get__(screen)
         return screen
 
+    def _prepare_startup(self, screen):
+        with patch.object(QApplication, "instance", return_value=None), \
+             patch("devices.apx_analyzer.validate_registered_apx_session",
+                   return_value=(True, "")):
+            return single.SingleTestScreen._prepare_startup_hardware(screen)
+
     def test_startup_ch3_on_is_verified_before_istj_sync(self):
         screen = self._startup_screen(["OFF", "ON"])
-        with patch.object(dmm_reader, "ensure_dmm_connected", return_value=True), \
+        with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=True), \
              patch.object(STM32RelayController, "prepare_and_sync",
-                          return_value="SYNC_CONFIRMED") as sync, \
-             patch.object(QApplication, "instance", return_value=None):
-            ready, error = single.SingleTestScreen._prepare_startup_hardware(screen)
+                          return_value="SYNC_CONFIRMED") as sync:
+            ready, error = self._prepare_startup(screen)
         self.assertTrue(ready, error)
         on_index = screen.commands.index("OUTP CH3,ON")
         verified_index = screen.commands.index("OUTP? CH3", on_index + 1)
         self.assertLess(on_index, verified_index)
         sync.assert_called_once()
 
-    def test_startup_leaves_already_on_ch3_untouched_and_accepts_empty_sync_state(self):
+    def test_startup_leaves_already_on_ch3_untouched_and_accepts_sync_response(self):
         screen = self._startup_screen(["ON"])
-        with patch.object(dmm_reader, "ensure_dmm_connected", return_value=True), \
+        with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=True), \
              patch.object(STM32RelayController, "prepare_and_sync",
-                          return_value="ALREADY_SYNCED") as sync, \
-             patch.object(QApplication, "instance", return_value=None):
-            ready, error = single.SingleTestScreen._prepare_startup_hardware(screen)
+                          return_value="SYNC_CONFIRMED") as sync:
+            ready, error = self._prepare_startup(screen)
         self.assertTrue(ready, error)
         self.assertNotIn("OUTP CH3,ON", screen.commands)
         sync.assert_called_once()
 
     def test_unknown_ch3_or_failed_sync_blocks_startup(self):
         unknown = self._startup_screen(["ERROR"])
-        with patch.object(dmm_reader, "ensure_dmm_connected", return_value=True), \
-             patch.object(STM32RelayController, "prepare_and_sync") as sync, \
-             patch.object(QApplication, "instance", return_value=None):
-            ready, error = single.SingleTestScreen._prepare_startup_hardware(unknown)
+        with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=True), \
+             patch.object(STM32RelayController, "prepare_and_sync") as sync:
+            ready, error = self._prepare_startup(unknown)
         self.assertFalse(ready)
-        self.assertIn("CH3", error)
+        self.assertIn("PSU", error)
         sync.assert_not_called()
 
         failed = self._startup_screen(["ON"])
-        with patch.object(dmm_reader, "ensure_dmm_connected", return_value=True), \
+        with patch.object(dmm_reader, "validate_dmm_for_startup", return_value=True), \
              patch.object(STM32RelayController, "prepare_and_sync",
-                          return_value="CONTROLLER_UNAVAILABLE"), \
-             patch.object(QApplication, "instance", return_value=None):
-            ready, error = single.SingleTestScreen._prepare_startup_hardware(failed)
+                          return_value="CONTROLLER_UNAVAILABLE"):
+            ready, error = self._prepare_startup(failed)
         self.assertFalse(ready)
-        self.assertEqual(error, "Microcontroller connection failed. Test was not started.")
+        self.assertIn("ISTJ Controller", error)
         self.assertTrue(any("ISTJ Controller" in str(call) for call in failed._emit_startup_hardware_status.call_args_list))
 
     def test_equipment_self_check_opens_directly_without_ch3_entry_gate(self):

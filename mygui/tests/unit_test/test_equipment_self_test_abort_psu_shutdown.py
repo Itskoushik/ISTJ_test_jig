@@ -1,11 +1,14 @@
 """Equipment Self Test abort uses explicit, verified CH1/CH2 shutdown."""
 
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from devices import apx_analyzer
 from screens.equipment_self_check_screen import SelfTestWorker
+from psu.psu_automation import PSUAutomation
 
 
 class _TrackingLock:
@@ -52,10 +55,36 @@ class EquipmentSelfTestAbortPsuShutdownTests(unittest.TestCase):
         worker._test_events = events
         return worker, events
 
+    def test_configure_channel_arms_current_plus_margin_before_output(self):
+        host = SimpleNamespace(is_aborted=lambda: False)
+        for channel, voltage, current in ((1, 28.0, 2.6), (2, 12.0, 2.0), (3, 5.0, 1.0)):
+            with self.subTest(channel=channel):
+                automation = PSUAutomation(host)
+                automation.psu_inst = object()
+                commands = []
+                def record_command(command):
+                    commands.append(command)
+                    return "ON" if "?" in command else ""
+                automation.psu_send_command = record_command
+
+                self.assertTrue(automation.configure_channel(channel, voltage, current))
+
+                limit = round(current + 0.2, 3)
+                threshold = f"SOUR{channel}:CURR:PROT {limit}"
+                protection_on = f"SOUR{channel}:CURR:PROT:STAT ON"
+                output_on = f":OUTP CH{channel},ON"
+                self.assertLess(commands.index(threshold), commands.index(protection_on))
+                self.assertLess(commands.index(protection_on), commands.index(output_on))
+
+
     def test_abort_sends_scoped_off_and_readback_pairs_in_order(self):
         worker, events = self._worker()
+        messages = []
+        worker.log_signal.connect(lambda message, error: messages.append((message, error)))
 
-        self.assertTrue(worker._shutdown_psu_ch1_ch2_for_abort())
+        terminal = StringIO()
+        with redirect_stdout(terminal):
+            self.assertTrue(worker._shutdown_psu_ch1_ch2_for_abort())
 
         self.assertEqual(events, [
             ("write", ":OUTP CH1,OFF"),
@@ -66,6 +95,9 @@ class EquipmentSelfTestAbortPsuShutdownTests(unittest.TestCase):
         self.assertEqual(worker._abort_psu_off_results, {1: True, 2: True})
         self.assertFalse(any("CH3" in command.upper() for _kind, command in events))
         self.assertFalse(any(command.strip().upper() == "OUTP OFF" for _kind, command in events))
+        self.assertIn("[CLEANUP] PSU CH1 forced OFF and verified.", terminal.getvalue())
+        self.assertIn("[CLEANUP] PSU CH2 forced OFF and verified.", terminal.getvalue())
+        self.assertFalse(any("forced OFF and verified" in message for message, _ in messages))
 
     def test_failed_readback_is_not_reported_as_verified_off(self):
         worker, events = self._worker(responses=("OFF", "ON"))
@@ -330,6 +362,44 @@ class EquipmentSelfTestAbortPsuShutdownTests(unittest.TestCase):
             worker.psu.ensure_channel_off.call_args_list,
             [unittest.mock.call(1), unittest.mock.call(2)],
         )
+
+
+class EquipmentSelfTestBackOCPTests(unittest.TestCase):
+    def test_leave_cleanup_disables_and_verifies_ocp_on_all_channels(self):
+        from screens.equipment_self_check_screen import _EquipmentLeaveCleanupThread
+
+        lock = __import__("threading").RLock()
+        events = []
+
+        class Instrument:
+            def write(self, command):
+                events.append(("write", command))
+
+            def query(self, command):
+                events.append(("query", command))
+                return "0"
+
+        instrument = Instrument()
+        owner = SimpleNamespace(psu_inst=instrument, psu_lock=lock)
+        monitor = SimpleNamespace(
+            _listeners=[], _psu_lock=lock,
+            _invoke_timer_owner=MagicMock(return_value=True),
+            _remove_dead_listener=MagicMock(return_value=True),
+        )
+        refresh = SimpleNamespace(wait=MagicMock(return_value=True))
+        thread = _EquipmentLeaveCleanupThread(
+            refresh, monitor, [], 0.0,
+            psu_owner=owner, psu_lock=lock, psu_handle=instrument,
+        )
+        results = []
+        thread.completed.connect(lambda ok, detail, _thread: results.append((ok, detail)))
+
+        thread.run()
+
+        for channel in (1, 2, 3):
+            self.assertIn(("write", f"SOUR{channel}:CURR:PROT:STAT OFF"), events)
+            self.assertIn(("query", f"SOUR{channel}:CURR:PROT:STAT?"), events)
+        self.assertEqual(results, [(True, "")])
 
 
 if __name__ == "__main__":

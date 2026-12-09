@@ -88,7 +88,7 @@ class RelayStateTracker:
             readiness = STM32RelayController.wait_until_ready(
                 max_attempts=3, delay=0.25, screen=screen
             )
-            if readiness not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+            if readiness != "SYNC_CONFIRMED":
                 cls.last_restore_failures = ["ALL (ISTJ CONTROLLER not ready)"]
                 log("ISTJ CONTROLLER is not ready; relay restoration was not attempted.", True)
                 return False

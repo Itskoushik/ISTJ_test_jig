@@ -328,6 +328,9 @@ class DeviceMonitor(QObject):
         self._disconnected_devices: set = set()     # tracks what is currently down
         self._psu_ui_reconnected_pending = False
         self._psu_ui_disconnected_pending = False
+        self._psu_reconnect_toast_emitted = False
+        self._psu_reconnect_cycle_active = False
+        self._mcu_reconnect_waiting_for_psu = False
         self._mcu_off_logged = False   # avoids re-printing "CH3 OFF, leaving it off" every 3s poll
         self._mcu_ch3_turned_on_at = None   # monotonic timestamp of the last genuine CH3 OFF→ON transition
         self._mcu_last_ch3_state = None     # last observed CH3 state, to detect the transition
@@ -492,6 +495,18 @@ class DeviceMonitor(QObject):
             self._lifecycle_generation += 1
             self._shutdown_in_progress = False
         self._worker = worker
+        worker_psu_lock = getattr(worker, "psu_lock", None)
+        if (worker_psu_lock is not None
+                and callable(getattr(worker_psu_lock, "acquire", None))
+                and callable(getattr(worker_psu_lock, "release", None))):
+            self._psu_lock = worker_psu_lock
+        # A test screen can replace a recovery/session owner while the
+        # monitor is paused. Rebind the surviving listener objects to the
+        # exact owner and lock used by transactions before resuming polling.
+        for listener in tuple(self._listeners):
+            if listener.device_type in (DeviceType.PSU, DeviceType.MCU):
+                listener.psu_owner = worker
+                listener.psu_lock = self._psu_lock
         self._monitoring_active = True
         for key, ui_name in (
             ("psu", "PSU (Power Supply)"), ("audio_analyzer", "Audio Analyzer"),
@@ -540,6 +555,31 @@ class DeviceMonitor(QObject):
         if self._reconnect_timer is not None:
             self._invoke_timer_owner("_start_reconnect_timer_on_owner")
         print("[DEVICE MONITOR] resumed from registry snapshot; no discovery performed", flush=True)
+
+    def pause_equipment_monitoring(self):
+        """Quiesce Equipment-only recovery without retiring shared sessions.
+
+        A reconnect strategy may already be doing VISA/serial work when the
+        user leaves Equipment Self Check. Invalidate its lifecycle token
+        before stopping the timer so it cannot publish a late replacement
+        into the shared registry after navigation. The current sessions are
+        deliberately left untouched and can be rebound on the next visit.
+        """
+        self._monitoring_active = False
+        self._lifecycle_generation += 1
+        for name in self._reconnect_generations:
+            self._reconnect_generations[name] += 1
+        if not self._invoke_timer_owner("_stop_reconnect_timer_on_owner"):
+            return False
+        for name, thread in tuple(self._reconnect_jobs.items()):
+            thread.cancel_event.set()
+            thread.requestInterruption()
+            print(
+                f"[DEVICE MONITOR] device={name} job={thread.job_id} "
+                f"event=CANCEL_REQUESTED lifecycle_generation={self._lifecycle_generation} "
+                "reason=equipment_navigation", flush=True,
+            )
+        return True
 
     def _ensure_mcu_listener(self, handle):
         current = next((lst for lst in self._listeners
@@ -734,11 +774,16 @@ class DeviceMonitor(QObject):
         if worker is None:
             return
         if handle is None:
-            self.mark_psu_session_disconnected(source)
+            self.mark_psu_session_disconnected(
+                source, source=f"ConnectionWorker:{source or 'session update'}",
+            )
             return
         manager = getattr(worker, "resource_managers", {}).get("psu")
+        current = self.registry.get("psu")
         session = self.publish_psu_session(
-            handle, resource_manager=manager, owner=source,
+            handle, resource_manager=manager,
+            owner=current.resource_manager_owner or "ConnectionWorker",
+            identity=(current.identity if current.handle is handle else None),
             announce=True,
         )
         if session is not None:
@@ -1169,6 +1214,8 @@ class DeviceMonitor(QObject):
                     if listener.device_type in (DeviceType.PSU, DeviceType.MCU):
                         listener.psu_inst = winning_handle
                         listener.psu_lock = self._psu_lock
+                        if listener.device_type == DeviceType.PSU:
+                            listener.registry_generation = winner.generation
                 return None
             self._disconnected_devices.discard("PSU (Power Supply)")
             if handle is not None:
@@ -1193,6 +1240,8 @@ class DeviceMonitor(QObject):
                 if listener.device_type in (DeviceType.PSU, DeviceType.MCU):
                     listener.psu_inst = handle
                     listener.psu_lock = self._psu_lock
+                    if listener.device_type == DeviceType.PSU:
+                        listener.registry_generation = session.generation
         if was_disconnected and announce:
             if self._self_test_status_suppressed:
                 self._psu_ui_reconnected_pending = True
@@ -1217,6 +1266,9 @@ class DeviceMonitor(QObject):
             # A stale failure callback must never clear a newer publication.
             if retired is None:
                 return None
+            self._psu_reconnect_toast_emitted = False
+            self._psu_reconnect_cycle_active = True
+            self._mcu_reconnect_waiting_for_psu = False
             self._invalidated_psu_owner_handles = tuple(
                 handle for handle in (registry_handle, owner_handle)
                 if handle is not None
@@ -2189,6 +2241,8 @@ class DeviceMonitor(QObject):
                 return False
             listener.finished.connect(self._on_listener_thread_finished)
             listener.disconnected.connect(self._on_disconnected)
+            if listener.device_type == DeviceType.PSU:
+                listener.registry_generation = self.registry.get("psu").generation
             self._listeners.append(listener)
             track_worker(listener, label=f"DeviceListener:{listener.device_type}",
                          registry=self.registry, owner=self._worker)
@@ -2413,6 +2467,30 @@ class DeviceMonitor(QObject):
             DeviceType.OSC: "oscilloscope", DeviceType.AUDIO: "audio_analyzer",
             DeviceType.MCU: "istj",
         }.get(device_type)
+        if device_type == DeviceType.PSU:
+            # PSU failures are queued across the Qt thread boundary. Reject a
+            # failure captured from an older handle/generation before it can
+            # invalidate the current registry session.
+            listener = self.sender()
+            with self._psu_lock:
+                current = self.registry.get("psu")
+                if ui_name in self._disconnected_devices and not current.connected:
+                    return
+                failed_handle = getattr(listener, "disconnect_handle", None)
+                failed_generation = getattr(listener, "disconnect_generation", None)
+                if listener is not None and failed_handle is not None:
+                    if failed_handle is not current.handle:
+                        return
+                    if (failed_generation is not None
+                            and failed_generation != current.generation):
+                        return
+                retired = self.mark_psu_session_disconnected(
+                    message, expected_generation=current.generation,
+                    source="PSUListener",
+                )
+                if retired is None:
+                    return
+            return
         if device_type == DeviceType.DMM:
             # Ignore a delayed disconnect signal from a listener that used a
             # superseded handle; it must not mark a newer session down.
@@ -2526,6 +2604,10 @@ class DeviceMonitor(QObject):
             return   # a self test owns PSU/DMM/scope/APx/COM: reconnect nothing now
 
         for ui_name in list(self._disconnected_devices):
+            if (ui_name == "Microcontroller"
+                    and "PSU (Power Supply)" in self._disconnected_devices):
+                # ISTJ is powered from CH3; retry COM only after PSU/CH3 recovery.
+                continue
             if ui_name in self._reconnect_jobs:
                 continue
             removal = self._removal_jobs.get(ui_name)
@@ -2562,6 +2644,14 @@ class DeviceMonitor(QObject):
             return
         if generation != self._reconnect_generations.get(ui_name, 0):
             print(f"[DEVICE LATENCY] device={ui_name} stale recovery result ignored", flush=True)
+            return
+        if (ui_name == "Microcontroller"
+                and "PSU (Power Supply)" in self._disconnected_devices):
+            self._retry_due[ui_name] = time.monotonic() + 1.0
+            print(
+                "[DEVICE RECONNECT] ISTJ recovery result deferred until PSU/CH3 recovery",
+                flush=True,
+            )
             return
         if not recovered:
             attempt = self._retry_attempts.get(ui_name, 0) + 1
@@ -2673,7 +2763,19 @@ class DeviceMonitor(QObject):
             f"generation={session.generation}", flush=True,
         )
         self.device_reconnected.emit(ui_name)
+        if ui_name == "PSU (Power Supply)":
+            self._psu_reconnect_toast_emitted = True
+            self._psu_reconnect_cycle_active = False
+            # Let the PSU toast enter the UI before starting the ISTJ toast.
+            QTimer.singleShot(0, self._flush_mcu_reconnect_after_psu)
         return True
+
+    def _flush_mcu_reconnect_after_psu(self):
+        if (not self._mcu_reconnect_waiting_for_psu
+                or not self._psu_reconnect_toast_emitted):
+            return
+        self._mcu_reconnect_waiting_for_psu = False
+        self.device_reconnected.emit("Microcontroller")
 
     @pyqtSlot()
     def _on_reconnect_attempt_finished(self, ui_name, thread):
@@ -2716,6 +2818,9 @@ class DeviceMonitor(QObject):
             if (current.connected and current.handle is not None
                     and "PSU (Power Supply)" in self._disconnected_devices):
                 print("[DEVICE RECONNECT] device=PSU event=RECOVERY_STARTED source=published-session", flush=True)
+                if (not self._self_test_status_suppressed
+                        and "Microcontroller" in self._disconnected_devices):
+                    self._ensure_ch3_after_idle_psu_reconnect(current.handle)
                 listener_ready = self._ensure_psu_listener(current.handle)
                 if listener_ready:
                     print("[DEVICE RECONNECT] device=PSU event=LISTENER_HANDOFF_COMPLETE", flush=True)
@@ -2775,6 +2880,9 @@ class DeviceMonitor(QObject):
                             with self._psu_lock:
                                 inst.close()
                         if winner.connected and winner.handle is not None:
+                            if (not self._self_test_status_suppressed
+                                    and "Microcontroller" in self._disconnected_devices):
+                                self._ensure_ch3_after_idle_psu_reconnect(winner.handle)
                             self._ensure_psu_listener(winner.handle)
                             return True
                         return False
@@ -2802,6 +2910,9 @@ class DeviceMonitor(QObject):
                             "reason=self_test_owns_session", flush=True,
                         )
                         return True
+                    if (not self._self_test_status_suppressed
+                            and "Microcontroller" in self._disconnected_devices):
+                        self._ensure_ch3_after_idle_psu_reconnect(inst)
                     if not self._ensure_psu_listener(inst):
                         print("[DEVICE RECONNECT] device=PSU event=LISTENER_HANDOFF_PENDING", flush=True)
                         return True
@@ -2832,6 +2943,40 @@ class DeviceMonitor(QObject):
                 f"{type(exc).__name__}: {exc}"
             )
         return False
+
+    def _ensure_ch3_after_idle_psu_reconnect(self, psu_handle) -> bool:
+        """After an idle-screen PSU recovery, ensure the ISTJ supply is ON."""
+        if (self._self_test_status_suppressed or self._abort_ch3_restore_block
+                or self._shutdown_in_progress or self._shutdown_pending):
+            print(
+                "[PSU RECONNECT] CH3 restore skipped because self-test, abort, or shutdown owns recovery",
+                flush=True,
+            )
+            return False
+        try:
+            with self._psu_lock:
+                state = str(psu_handle.query(":OUTP? CH3")).strip().upper()
+                if state in ("1", "ON"):
+                    print("[PSU RECONNECT] CH3 already ON; leaving voltage/current unchanged", flush=True)
+                elif state in ("0", "OFF"):
+                    print("[PSU RECONNECT] CH3 is OFF; restoring 5 V / 1 A and enabling output", flush=True)
+                    psu_handle.write("SOUR3:VOLT 5.0")
+                    psu_handle.write("SOUR3:CURR 1.0")
+                    psu_handle.write(":OUTP CH3,ON")
+                    state = str(psu_handle.query(":OUTP? CH3")).strip().upper()
+                    if state not in ("1", "ON"):
+                        raise RuntimeError(f"CH3 output did not verify ON (reported {state!r})")
+                else:
+                    raise RuntimeError(f"Invalid CH3 output readback: {state!r}")
+            self.note_ch3_output_state(state)
+            print("[PSU RECONNECT] CH3 recovery verified ON", flush=True)
+            return True
+        except Exception as exc:
+            print(
+                f"[PSU RECONNECT] CH3 recovery failed: {type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            return False
 
     def recover_psu_for_active_self_test(self, stale_handle, error):
         """Run the shared targeted DP832 recovery while a self-test owns PSU I/O.
@@ -3160,7 +3305,6 @@ class DeviceMonitor(QObject):
             # frame, validates its response, and publishes the serial owner.
             # It never queries or changes PSU CH3.
             sync_ok = STM32RelayController.sync(expected_generation=registry_generation)
-            sync_empty = bool(getattr(STM32RelayController, "_last_sync_rx_empty", False))
             current = self.registry.get("istj")
             ser = current.handle if current.connected else None
             if (expected_generation is not None
@@ -3174,7 +3318,7 @@ class DeviceMonitor(QObject):
                     f"reason={getattr(STM32RelayController, '_last_sync_error', '')}", flush=True,
                 )
                 return False
-            if not sync_ok and not sync_empty:
+            if not sync_ok:
                 print("[DEVICE RECONNECT] device=ISTJ event=SYNC_FAILED", flush=True)
                 return False
             print("[DEVICE RECONNECT] device=ISTJ event=SESSION_VALIDATED", flush=True)
@@ -3455,6 +3599,13 @@ class DeviceMonitor(QObject):
             if was_down:
                 if self._suppress_mcu_ui_signals:
                     self._mcu_ui_signal_pending = ("reconnected", None)
+                elif (self._psu_reconnect_cycle_active
+                      and not self._psu_reconnect_toast_emitted):
+                    self._mcu_reconnect_waiting_for_psu = True
+                    print(
+                        "[DEVICE RECONNECT] ISTJ toast deferred until PSU reconnect toast starts",
+                        flush=True,
+                    )
                 else:
                     self.device_reconnected.emit("Microcontroller")
         else:

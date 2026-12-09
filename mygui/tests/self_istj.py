@@ -1018,7 +1018,7 @@ def _visual_inspection_check(screen, message, image_filename, h_row, i_row):
 
     if passed:
         screen.log_signal.emit(f"Operator confirmed: {message.strip()} — YES (PASS)", False)
-    else:
+    elif not getattr(screen, "last_operator_popup_closed", False):
         screen.log_signal.emit(f"Operator response: {message.strip()} — {response or 'NO RESPONSE'} (FAIL)", True)
 
     return passed
@@ -1124,28 +1124,37 @@ def _run_visual_inspection_test(screen):
 
     # ── COM key relays: S27,S29,S30,S32,S34,S33 → DS1..DS6 ───────────────
     com_steps = [
-        (STM32RelayController.set_s27_on, STM32RelayController.set_s27_off, 176, "DS1 (COM 1 KEY)", "ds_01.jpeg", 176, 176),
-        (STM32RelayController.set_s29_on, STM32RelayController.set_s29_off, 177, "DS2 (COM 2 KEY)", "ds_02.jpeg", 177, 177),
-        (STM32RelayController.set_s30_on, STM32RelayController.set_s30_off, 178, "DS3 (COM 3 KEY)", "ds_03.jpeg", 178, 178),
-        (STM32RelayController.set_s32_on, STM32RelayController.set_s32_off, 179, "DS4 (COM 4 KEY)", "ds_04.jpeg", 179, 179),
-        (STM32RelayController.set_s34_on, STM32RelayController.set_s34_off, 180, "DS5 (COM 5 KEY)", "ds_05.jpeg", 180, 180),
-        (STM32RelayController.set_s33_on, STM32RelayController.set_s33_off, 181, "DS6 (COM 6 KEY)", "ds_06.jpeg", 181, 181),
+        (STM32RelayController.set_s27_on, STM32RelayController.set_s27_off, 176, "DS1 (COM 1 KEY)", "com1.jpg", 176, 176),
+        (STM32RelayController.set_s29_on, STM32RelayController.set_s29_off, 177, "DS2 (COM 2 KEY)", "com2.jpg", 177, 177),
+        (STM32RelayController.set_s30_on, STM32RelayController.set_s30_off, 178, "DS3 (COM 3 KEY)", "com3.jpg", 178, 178),
+        (STM32RelayController.set_s32_on, STM32RelayController.set_s32_off, 179, "DS4 (COM 4 KEY)", "com4.jpg", 179, 179),
+        (STM32RelayController.set_s34_on, STM32RelayController.set_s34_off, 180, "DS5 (COM 5 KEY)", "com5.jpg", 180, 180),
+        (STM32RelayController.set_s33_on, STM32RelayController.set_s33_off, 181, "DS6 (COM 6 KEY)", "com6.jpg", 181, 181),
     ]
     for on_fn, off_fn, f_row, ds_label, img, h_row, i_row in com_steps:
-        message = f"• {ds_label} LED should illuminate."
+        message = (
+            f"• {ds_label} LED should illuminate.\n"
+            "• DS9 (LOCAL) LED should illuminate."
+        )
         p = _visual_relay_step(screen, on_fn, off_fn, f_row, ds_label, message, img, h_row, i_row)
         overall_pass &= p
 
     # ── NORM / STBY / LOCAL: S21, S22, S23(off) → DS7, DS8, DS9 ──────────
     p = _visual_relay_step(
         screen, STM32RelayController.set_s22_on, STM32RelayController.set_s22_off,
-        182, "DS7 (NORM PWR)", "• DS7 (NORM PWR) LED should illuminate.", "ds_07.jpeg", 182, 182
+        182, "DS7 (NORM PWR)",
+        "• DS7 (NORM PWR) LED should illuminate.\n"
+        "• DS9 (LOCAL) LED should illuminate.",
+        "ds7.jpg", 182, 182
     )
     overall_pass &= p
     
     p = _visual_relay_step(
         screen, STM32RelayController.set_s21_on, STM32RelayController.set_s21_off,
-        183, "DS8 (STBY PWR)", "• DS8 (STBY PWR) LED should illuminate.", "ds_08.jpeg", 183, 183
+        183, "DS8 (STBY PWR)",
+        "• DS8 (STBY PWR) LED should illuminate.\n"
+        "• DS9 (LOCAL) LED should illuminate.",
+        "ds8.jpg", 183, 183
     )
     overall_pass &= p
 
@@ -1158,7 +1167,9 @@ def _run_visual_inspection_test(screen):
         screen.log_signal.emit("ERROR: DS9 (LOCAL) — failed to set S23 to LOCAL (FAIL)", True)
     time.sleep(0.5)
     p = _visual_inspection_check(
-        screen, "• DS9 (LOCAL) LED should illuminate.", "ds_09.jpeg", 184, 184
+        screen,
+        "• DS9 (LOCAL) LED should illuminate.",
+        "ds_09.jpeg", 184, 184
     )
     overall_pass &= (s23_off_ok and p)
 
@@ -1166,14 +1177,18 @@ def _run_visual_inspection_test(screen):
     p = _visual_relay_step(
         screen, STM32RelayController.set_s24_on, STM32RelayController.set_s24_off,
         185, "DS10/DS11 (+VN/-VN)",
-        "• DS10 (+VN) and DS11 (-VN) LEDs should illuminate.", "ds_10_11.jpeg", 185, 185
+        "• DS10 (+VN) and DS11 (-VN) LEDs should illuminate.\n"
+        "• DS9 (LOCAL) LED should illuminate.",
+        "ds91011.jpg", 185, 185
     )
     overall_pass &= p
 
     p = _visual_relay_step(
         screen, STM32RelayController.set_s25_on, STM32RelayController.set_s25_off,
-        187, "DS12/DS13 (+VN/-VN)",
-        "• DS12 (+VN) and DS13 (-VN) LEDs should illuminate.", "ds_12_13.jpeg", 187, 187
+        187, "DS12/DS13 (+VS/-VS)",
+        "• DS12 (+VS) and DS13 (-VS) LEDs should illuminate.\n"
+        "• DS9 (LOCAL) LED should illuminate.",
+        "ds91213.jpg", 187, 187
     )
     overall_pass &= p
 
@@ -1185,7 +1200,9 @@ def _run_visual_inspection_test(screen):
     p = _visual_relay_step(
         screen, STM32RelayController.set_s26_on, STM32RelayController.set_s26_off,
         189, "DS14 (+28V LIGHT)",
-        "• DS14 (+28V LIGHT) LED should illuminate.", "ds_14.jpeg", 189, 189
+        "• DS14 (+28V LIGHT) LED should illuminate.\n"
+        "• DS9 (LOCAL) LED should illuminate.",
+        "ds14.jpg", 189, 189
     )
     overall_pass &= p
 
@@ -1222,8 +1239,9 @@ def _run_visual_inspection_test(screen):
             # 4. Display the DS15 inspection popup.
             p = _visual_inspection_check(
                 screen,
-                "• DS15 (REMOTE) LED should illuminate.",
-                "ds_15.jpeg",
+                "• DS15 (REMOTE) LED should illuminate.\n"
+                "• DS9 (LOCAL) LED should extinguish.",
+                "ds15.jpg",
                 190,
                 190,
             )
@@ -1328,8 +1346,9 @@ def _run_norm_stby_remote_test(screen):
     time.sleep(0.5)
     p1 = _visual_inspection_check(
         screen,
-        "NORM PWR: DS10 (+VN) & DS11 (-VN) LEDs should illuminate.",
-        "ds_10_11.jpeg", 206, 206
+        "• NORM PWR: DS10 (+VN) & DS11 (-VN) LEDs should illuminate.\n"
+        "• DS9 (LOCAL) LED should illuminate.",
+        "ds91011.jpg", 206, 206
     )
     overall_pass &= (s24_ok and p1)
     time.sleep(0.3)
@@ -1344,8 +1363,10 @@ def _run_norm_stby_remote_test(screen):
     _psu_channel_on(screen, 1, 28.0, 1.0)
     p2 = _visual_inspection_check(
         screen,
-        "NORM PWR: DS10 (+VN) & DS11 (-VN) LEDs should extinguish.",
-        "ds_10_11.jpeg", 208, 208
+        "• NORM PWR: DS10 (+VN) & DS11 (-VN) LEDs should extinguish.\n"
+        "• DS9 (LOCAL) LED should extinguish.\n"
+        "• DS15 (REMOTE) LED should illuminate.",
+        "ds15.jpg", 208, 208
     )
     overall_pass &= (s23_rem_ok1 and p2)
     time.sleep(0.3)
@@ -1368,8 +1389,9 @@ def _run_norm_stby_remote_test(screen):
     time.sleep(0.5)
     p3 = _visual_inspection_check(
         screen,
-        "STBY PWR: DS12 (+VN) & DS13 (-VN) LEDs should illuminate.",
-        "ds_12_13.jpeg", 207, 207
+        "• STBY PWR: DS12 (+VS) & DS13 (-VS) LEDs should illuminate.\n"
+        "• DS9 (LOCAL) LED should illuminate.",
+        "ds91213.jpg", 207, 207
     )
     overall_pass &= (s25_ok and p3)
     time.sleep(0.3)
@@ -1385,8 +1407,10 @@ def _run_norm_stby_remote_test(screen):
     time.sleep(0.5)
     p4 = _visual_inspection_check(
         screen,
-        "STBY PWR: DS12 (+VN) & DS13 (-VN) LEDs should extinguish.",
-        "ds_12_13.jpeg", 209, 209
+        "• STBY PWR: DS12 (+VS) & DS13 (-VS) LEDs should extinguish.\n"
+        "• DS9 (LOCAL) LED should extinguish.\n"
+        "• DS15 (REMOTE) LED should illuminate.",
+        "ds15.jpg", 209, 209
     )
     overall_pass &= (s23_rem_ok2 and p4)
     time.sleep(0.3)

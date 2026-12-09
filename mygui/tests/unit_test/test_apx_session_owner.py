@@ -35,6 +35,40 @@ class APxSessionOwnerTests(unittest.TestCase):
             level=self.previous_state.level,
         )
 
+    def test_process_count_detects_audio_precision_vendor_qualified_image_name(self):
+        processes = [
+            SimpleNamespace(info={
+                "name": "AudioPrecision.APx500.exe",
+                "exe": r"C:\Program Files\Audio Precision\APx500 9.2\AudioPrecision.APx500.exe",
+            }),
+            SimpleNamespace(info={
+                "name": "AudioPrecision.RealTime.exe",
+                "exe": r"C:\Program Files\Audio Precision\APx500 9.2\AudioPrecision.RealTime.exe",
+            }),
+        ]
+        with patch.object(apx_analyzer.os, "name", "nt"), \
+             patch("psutil.process_iter", return_value=processes):
+            count = apx_analyzer._apx_process_count()
+
+        self.assertEqual(count, 1)
+        self.assertIn("audioprecision.apx500.exe", apx_analyzer.APX_LAST_PROCESS_DIAGNOSTIC)
+
+    def test_process_count_fallback_parses_quoted_windows_tasklist_csv(self):
+        output = (
+            '"AudioPrecision.APx500.exe","1234","Console","1","200,000 K"\n'
+            '"python.exe","5678","Console","1","40,000 K"\n'
+            '"AudioPrecision.RealTime.exe","9012","Console","1","210,000 K"\n'
+        )
+        with patch.object(apx_analyzer.os, "name", "nt"), \
+             patch("psutil.process_iter", side_effect=ImportError("mock unavailable")), \
+             patch.object(apx_analyzer.subprocess, "run", return_value=SimpleNamespace(
+                 returncode=0, stdout=output,
+             )):
+            count = apx_analyzer._apx_process_count()
+
+        self.assertEqual(count, 1)
+        self.assertIn("audioprecision.apx500.exe", apx_analyzer.APX_LAST_PROCESS_DIAGNOSTIC)
+
     def test_publish_and_invalidate_use_one_generation_aware_owner(self):
         session = MagicMock()
         start = apx_analyzer.apx_session_snapshot().generation
@@ -278,11 +312,10 @@ class APxSessionOwnerTests(unittest.TestCase):
         apx_analyzer.APX_SESSION_OWNER.bind_registry(registry)
         stale = SimpleNamespace(
             Version=SimpleNamespace(SoftwareVersion="9.2"), IsDemoMode=False,
-            OperatingMode="BenchMode",
         )
         replacement = SimpleNamespace(
             Version=SimpleNamespace(SoftwareVersion="9.2"), IsDemoMode=False,
-            OperatingMode="BenchMode", CreateNewProject=MagicMock(),
+            CreateNewProject=MagicMock(),
         )
         apx_analyzer.set_apx(stale)
         with patch.object(apx_analyzer, "_apx_process_count", return_value=1), \

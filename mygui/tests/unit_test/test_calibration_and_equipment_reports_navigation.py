@@ -238,6 +238,40 @@ class CalibrationAndEquipmentReportsNavigationTests(unittest.TestCase):
                 equipment.close()
                 selection.close()
 
+    def test_hardcoded_rack_2_uses_its_defaults_database_and_report_template(self):
+        db = SimpleNamespace(
+            conn=SimpleNamespace(close=lambda: None),
+            get_all=lambda: {},
+            upsert=lambda *_args: None,
+        )
+        with patch.object(equipment_module, "ACTIVE_RACK", 2), \
+                patch.object(equipment_module, "CalibrationDB", return_value=db) as db_type, \
+                patch.object(
+                    equipment_module, "generate_and_print_calibration_report",
+                    return_value=Path("rack2.pdf"),
+                ) as generate_report:
+            equipment = EquipmentSelfCheckScreen({})
+            try:
+                self.assertEqual(equipment.active_rack, 2)
+                self.assertEqual(
+                    Path(db_type.call_args.args[0]).name,
+                    "calibration_rack2.db",
+                )
+                self.assertEqual(
+                    equipment.calibration_data["PSU (POWER SUPPLY)"]["last"].isoformat(),
+                    "2026-03-19",
+                )
+                equipment.on_print_calibration_report()
+                generate_report.assert_called_once_with(
+                    equipment.calibration_data,
+                    template_path=equipment_module.EXCEL_TEMPLATE_CALIBRATION,
+                )
+            finally:
+                equipment.close()
+
+    def test_equipment_self_test_defaults_to_rack_1(self):
+        self.assertEqual(equipment_module.ACTIVE_RACK, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

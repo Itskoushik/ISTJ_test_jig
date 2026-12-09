@@ -44,7 +44,8 @@ class PSUScpiRegressionTests(unittest.TestCase):
             self.psu.worker_channel_1()
         self.assertEqual(
             [call.args[0] for call in self.psu.psu_inst.write.call_args_list],
-            ["*CLS", "SOUR1:VOLT 28.0", "SOUR1:CURR 2.6", ":OUTP CH1,ON"],
+            ["*CLS", "SOUR1:VOLT 28.0", "SOUR1:CURR 2.6",
+             "SOUR1:CURR:PROT 2.8", "SOUR1:CURR:PROT:STAT ON", ":OUTP CH1,ON"],
         )
         self.assertEqual(self.host.messages, [])
         self.assertEqual(output.getvalue().splitlines(), [
@@ -94,7 +95,8 @@ class PSUScpiRegressionTests(unittest.TestCase):
         self.assertTrue(self.psu.configure_channel(1, 7.0, 1.0))
         self.assertEqual(
             [call.args[0] for call in self.psu.psu_inst.write.call_args_list],
-            ["*CLS", "SOUR1:VOLT 7.0", "SOUR1:CURR 1.0", ":OUTP CH1,ON"],
+            ["*CLS", "SOUR1:VOLT 7.0", "SOUR1:CURR 1.0",
+             "SOUR1:CURR:PROT 1.2", "SOUR1:CURR:PROT:STAT ON", ":OUTP CH1,ON"],
         )
         self.assertNotIn("INST:NSEL 1", [
             call.args[0] for call in self.psu.psu_inst.write.call_args_list

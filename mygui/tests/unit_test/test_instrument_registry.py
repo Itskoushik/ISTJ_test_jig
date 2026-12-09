@@ -1,6 +1,7 @@
 """Hardware-free tests for the Run All instrument session registry."""
 
 import unittest
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -66,6 +67,72 @@ class InstrumentRegistryTests(unittest.TestCase):
             set(self.registry.snapshot()),
             {"psu", "dmm", "oscilloscope", "audio_analyzer", "istj"},
         )
+
+    def test_connection_worker_publishes_scanned_dmm_and_scope_without_monitor(self):
+        from workers.connection_worker import ConnectionWorker
+        from core import dmm_reader
+        from devices.oscilloscope_connection import OSC_IO_LOCK
+
+        worker = ConnectionWorker(self.registry)
+        scan_manager = object()
+        cases = (
+            ("dmm", "dmm_connection", "RIGOL TECHNOLOGIES,DM3068,DM3A0001,00.01",
+             dmm_reader._dmm_lock),
+            ("oscilloscope", "oscilloscope_connection", "RIGOL TECHNOLOGIES,DS1054Z,DS1A0001,00.01",
+             OSC_IO_LOCK),
+        )
+        for key, attribute, identity, io_lock in cases:
+            with self.subTest(key=key):
+                handle = MagicMock()
+                handle.resource_name = f"USB::{key.upper()}"
+                generation_before = self.registry.get(key).generation
+                result = worker._publish_scanned_session(
+                    key, attribute, handle, identity=identity,
+                    resource_manager=scan_manager,
+                    resource_manager_owner="ConnectionWorker VISA scan",
+                    io_lock=io_lock,
+                )
+                session = self.registry.get(key)
+                self.assertIs(result, handle)
+                self.assertIs(getattr(worker, attribute), handle)
+                self.assertTrue(session.connected)
+                self.assertIs(session.handle, handle)
+                self.assertEqual(session.identity, identity)
+                self.assertEqual(session.resource_manager_owner, "ConnectionWorker VISA scan")
+                self.assertIs(session.resource_manager, scan_manager)
+                self.assertIs(session.io_lock, io_lock)
+                self.assertGreater(session.generation, generation_before)
+
+    def test_connection_worker_adopts_valid_newer_dmm_and_closes_duplicate_candidate(self):
+        from workers.connection_worker import ConnectionWorker
+        from core import dmm_reader
+
+        identity = "RIGOL TECHNOLOGIES,DM3068,DM3A0001,00.01"
+        manager = object()
+        existing = MagicMock()
+        existing.resource_name = "USB::DMM"
+        existing.query.return_value = identity
+        session = self.registry.publish(
+            "dmm", existing, resource_name=existing.resource_name,
+            identity=identity, resource_manager=manager,
+            resource_manager_owner="Equipment Self Test",
+            io_lock=dmm_reader._dmm_lock,
+        )
+        candidate = MagicMock()
+        candidate.resource_name = "USB::DMM-DUPLICATE"
+        worker = ConnectionWorker(self.registry)
+
+        result = worker._publish_scanned_session(
+            "dmm", "dmm_connection", candidate, identity=identity,
+            resource_manager=object(), resource_manager_owner="ConnectionWorker VISA scan",
+            io_lock=dmm_reader._dmm_lock,
+        )
+
+        self.assertIs(result, existing)
+        self.assertIs(worker.dmm_connection, existing)
+        self.assertTrue(candidate.close.called)
+        self.assertEqual(self.registry.get("dmm").generation, session.generation)
+        self.assertIs(self.registry.get("dmm").handle, existing)
 
     def test_listener_pause_waits_for_in_flight_poll_and_blocks_new_polls(self):
         listener = DeviceListener(DeviceType.PSU)
@@ -160,6 +227,7 @@ class InstrumentRegistryTests(unittest.TestCase):
         worker.resource_managers["psu"] = manager
         worker.publish_psu_session(handle, "test", resource_name=handle.resource_name,
                                    identity="RIGOL,DP832", resource_manager=manager)
+        session = self.registry.get("psu")
         monitor = DeviceMonitor(registry=self.registry)
         monitor._worker = worker
 
@@ -222,6 +290,127 @@ class InstrumentRegistryTests(unittest.TestCase):
         self.assertIsNone(self.registry.get("psu").handle)
         self.assertIsNone(worker.psu_inst)
         self.assertFalse(worker.device_status["PSU (Power Supply)"])
+
+    def test_same_worker_and_registry_psu_handle_reconciliation_is_idempotent(self):
+        from workers.connection_worker import ConnectionWorker
+
+        handle = MagicMock()
+        handle.resource_name = "USB::RIGOL::DP832"
+        manager = object()
+        session = self.registry.publish(
+            "psu", handle, resource_name=handle.resource_name,
+            identity="RIGOL,DP832", resource_manager=manager,
+            resource_manager_owner="devices.power_supply",
+        )
+        worker = ConnectionWorker(self.registry)
+        worker.psu_inst = handle
+        worker.psu_session_valid = True
+        worker.resource_managers["psu"] = manager
+        monitor = DeviceMonitor(registry=self.registry)
+
+        monitor.publish_worker_sessions(worker)
+
+        current = self.registry.get("psu")
+        self.assertIs(current.handle, handle)
+        self.assertEqual(current.generation, session.generation)
+        self.assertIs(worker.psu_inst, handle)
+
+    def test_concurrent_psu_recovery_and_worker_reconciliation_preserve_winner(self):
+        from workers.connection_worker import ConnectionWorker
+
+        old = MagicMock()
+        old.resource_name = "USB::OLD::PSU"
+        initial = self.registry.publish("psu", old, resource_name=old.resource_name)
+        replacement = MagicMock()
+        replacement.resource_name = "USB::NEW::PSU"
+        worker = ConnectionWorker(self.registry)
+        worker.psu_inst = old
+        worker.psu_session_valid = True
+        worker.resource_managers["psu"] = object()
+        monitor = DeviceMonitor(registry=self.registry)
+        monitor._worker = worker
+        barrier = threading.Barrier(3)
+        errors = []
+
+        def recover():
+            try:
+                barrier.wait()
+                monitor.publish_psu_session(
+                    replacement, resource_manager=worker.resource_managers["psu"],
+                    identity="RIGOL,DP832", expected_generation=initial.generation,
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        def reconcile():
+            try:
+                barrier.wait()
+                monitor.publish_worker_sessions(worker)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=recover), threading.Thread(target=reconcile)]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        for thread in threads:
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+
+        current = self.registry.get("psu")
+        self.assertEqual(errors, [])
+        self.assertTrue(current.connected)
+        self.assertIs(current.handle, replacement)
+        self.assertIs(worker.psu_inst, replacement)
+        self.assertEqual(worker.psu_session_generation, current.generation)
+
+    def test_stale_psu_listener_callback_cannot_invalidate_recovered_handle(self):
+        from devices.device_types import DeviceType
+
+        old_handle = object()
+        new_handle = object()
+        old_session = self.registry.publish("psu", old_handle, resource_name="USB::OLD")
+        monitor = DeviceMonitor(registry=self.registry)
+        new_session = monitor.publish_psu_session(
+            new_handle, resource_manager=object(), identity="RIGOL,DP832",
+            expected_generation=old_session.generation,
+        )
+        old_listener = SimpleNamespace(
+            disconnect_handle=old_handle,
+            disconnect_generation=old_session.generation,
+            psu_inst=new_handle,  # monitor already rebound its compatibility ref
+        )
+        monitor.sender = lambda: old_listener
+
+        DeviceMonitor._on_disconnected(
+            monitor, DeviceType.PSU, "late failure from old PSU listener",
+        )
+
+        current = self.registry.get("psu")
+        self.assertTrue(current.connected)
+        self.assertIs(current.handle, new_handle)
+        self.assertEqual(current.generation, new_session.generation)
+
+    def test_current_psu_listener_callback_invalidates_only_its_generation(self):
+        from devices.device_types import DeviceType
+
+        handle = object()
+        initial = self.registry.publish("psu", handle, resource_name="USB::PSU")
+        monitor = DeviceMonitor(registry=self.registry)
+        listener = SimpleNamespace(
+            disconnect_handle=handle,
+            disconnect_generation=initial.generation,
+            psu_inst=handle,
+        )
+        monitor.sender = lambda: listener
+
+        DeviceMonitor._on_disconnected(monitor, DeviceType.PSU, "current PSU failed")
+
+        current = self.registry.get("psu")
+        self.assertFalse(current.connected)
+        self.assertIsNone(current.handle)
+        self.assertEqual(current.generation, initial.generation + 1)
+        self.assertEqual(current.last_error, "current PSU failed")
 
     def test_new_psu_handle_can_publish_after_old_handle_was_invalidated(self):
         from workers.connection_worker import ConnectionWorker

@@ -1,6 +1,6 @@
-import os
-import sys
+﻿import os
 import subprocess
+import csv
 import time
 import threading
 import enum
@@ -80,6 +80,7 @@ def find_apx_install_dir():
 APX_API_AVAILABLE = False
 APX_API_IMPORT_ERROR = None
 APX_LAST_CONNECTION_DIAGNOSTIC = None
+APX_LAST_PROCESS_DIAGNOSTIC = None
 _APX_DLL_DIRECTORY_HANDLES = []
 try:
     import clr
@@ -99,19 +100,6 @@ try:
     # APx API assemblies stay external and are never bundled in this app.
     clr.AddReference(str(_apx_api_dir / "AudioPrecision.API2.dll"))
     clr.AddReference(str(_apx_api_dir / "AudioPrecision.API.dll"))
-    # APx 9.2's remote OperatingMode property depends on this managed
-    # assembly. Make its installed directory visible to pythonnet's CLR
-    # resolver before the first remote API call; AddDllDirectory alone only
-    # affects native DLL lookup.
-    try:
-        _sb_services = next(_apx_install_dir.rglob("AudioPrecision.Om.SbServices.dll"), None)
-    except OSError:
-        _sb_services = None
-    if _sb_services is not None:
-        _sb_services_dir = str(_sb_services.parent)
-        if _sb_services_dir not in sys.path:
-            sys.path.insert(0, _sb_services_dir)
-        clr.AddReference(str(_sb_services))
     from AudioPrecision.API import *
     APX_API_AVAILABLE = True
 except Exception as _apx_import_error:
@@ -840,21 +828,70 @@ def _serialized_apx(operation):
 
 def _apx_process_count():
     """Return the number of APx500 processes, or None if Windows cannot confirm it."""
+    global APX_LAST_PROCESS_DIAGNOSTIC
     if os.name != "nt":
+        APX_LAST_PROCESS_DIAGNOSTIC = "process enumeration is Windows-only"
         return 0
+    apx_names = {"apx500.exe", "audioprecision.apx500.exe", "audioprecision.apx500"}
+    psutil_error = "unavailable"
+    try:
+        # APx 9.2 installs the GUI as AudioPrecision.APx500.exe. Use the
+        # executable name rather than tasklist's exact-name filter, which
+        # misses this vendor-qualified image name and falsely reports zero.
+        import psutil
+
+        matches = []
+        denied = []
+        for process in psutil.process_iter(("name", "exe")):
+            try:
+                info = process.info
+                name = os.path.basename(str(info.get("name") or "")).casefold()
+                executable = os.path.basename(str(info.get("exe") or "")).casefold()
+                if name in apx_names or executable in apx_names:
+                    matches.append(name or executable)
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied as exc:
+                denied.append(str(exc))
+        APX_LAST_PROCESS_DIAGNOSTIC = (
+            f"psutil image_names={matches!r}; inaccessible_processes={len(denied)}"
+        )
+        if not matches and denied:
+            # Do not turn incomplete visibility into a false "not running".
+            raise PermissionError(
+                f"psutil could not inspect {len(denied)} process(es) and found no APx match"
+            )
+        return len(matches)
+    except ImportError:
+        pass
+    except Exception as exc:
+        psutil_error = f"{type(exc).__name__}: {exc}"
+    else:
+        psutil_error = ""
     try:
         result = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq APx500.exe", "/FO", "CSV", "/NH"],
+            ["tasklist", "/FO", "CSV", "/NH"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, timeout=3, check=False,
         )
         if result.returncode != 0 or "ERROR:" in result.stdout.upper():
+            APX_LAST_PROCESS_DIAGNOSTIC = (
+                f"psutil={psutil_error or 'unavailable'}; tasklist returncode={result.returncode}; "
+                f"stdout={result.stdout!r}"
+            )
             return None
-        return sum(
-            1 for line in result.stdout.splitlines()
-            if line.strip().strip('"').lower().startswith('apx500.exe,')
+        image_names = [
+            row[0].strip().casefold()
+            for row in csv.reader(result.stdout.splitlines())
+            if row
+        ]
+        matches = [name for name in image_names if name in apx_names]
+        APX_LAST_PROCESS_DIAGNOSTIC = (
+            f"psutil={psutil_error or 'unavailable'}; tasklist matching_image_names={matches!r}"
         )
-    except Exception:
+        return len(matches)
+    except Exception as exc:
+        APX_LAST_PROCESS_DIAGNOSTIC = f"{type(exc).__name__}: {exc}"
         return None
 
 
@@ -910,6 +947,55 @@ def apx_session_health():
     APX_SESSION_OWNER.update(valid=True)
     _register_apx_app_closing_handler()
     return ("demo" if demo else "healthy"), version, instance
+
+
+def validate_registered_apx_session(registry):
+    """Return whether the existing APx session is healthy and app-owned.
+
+    Test startup only validates the session established by ConnectionWorker;
+    it must not launch APx or create a replacement automation proxy here.
+    """
+    if registry is None:
+        return False, "The shared instrument registry is unavailable."
+    try:
+        owner = APX_SESSION_OWNER.snapshot()
+        registered = registry.get("audio_analyzer")
+    except Exception as exc:
+        return False, f"APx session validation failed: {type(exc).__name__}: {exc}"
+
+    handle = owner.handle
+    if (not owner.valid or handle is None
+            or not registered.connected or registered.handle is not handle):
+        return False, "APx session is not the healthy session owned by this application."
+
+    # Do not make a remote .NET call through a proxy if APx has already exited.
+    # A stale Remoting proxy can otherwise spend about ten seconds timing out
+    # during test preflight before it reports the known missing process.
+    process_count = _apx_process_count()
+    if process_count == 0:
+        _apx_terminal_diagnostic(
+            f"[APX PROCESS CHECK] APx500.exe not found; "
+            f"{APX_LAST_PROCESS_DIAGNOSTIC or 'no tasklist detail'}"
+        )
+        APX_SESSION_OWNER.invalidate_current(
+            handle, "APx process is not running during startup readiness validation",
+            expected_generation=owner.generation,
+        )
+        return False, "APx software is not running."
+    if process_count is None:
+        return False, "APx process state could not be confirmed."
+    if process_count != 1:
+        return False, f"Found {process_count} APx500 processes; session ownership is ambiguous."
+
+    state, _version, handle = apx_session_health()
+    if state != "healthy" or handle is None:
+        return False, f"APx is not ready (session state: {state})."
+    owner = APX_SESSION_OWNER.snapshot()
+    registered = registry.get("audio_analyzer")
+    if (not owner.valid or owner.handle is not handle
+            or not registered.connected or registered.handle is not handle):
+        return False, "APx session is not the healthy session owned by this application."
+    return True, ""
 
 
 
@@ -1071,10 +1157,6 @@ def _connect_apx_impl(log_callback=None):
                 )
             version = str(candidate.Version.SoftwareVersion)
             is_demo = bool(candidate.IsDemoMode)
-            # Version/demo queries can succeed while a later remote API
-            # property fails to deserialize a dependent APx assembly. Probe
-            # the property named in the APx startup failure before publishing.
-            _ = candidate.OperatingMode
             if is_demo:
                 APX_LAST_CONNECTION_DIAGNOSTIC = (
                     "APx software reports demo mode; analyzer automation is unavailable"
@@ -1869,12 +1951,24 @@ def audible_reduce_until_silent(self, step_uv=60):
             True,
             260
         )
-        _wait_audio_test_abortable(self, 1.0)
+        for _ in range(10):
+            _check_audio_test_abort(self)
+            if getattr(self, "last_operator_response", None) == "CLOSE":
+                break
+            _wait_audio_test_abortable(self, 0.1)
 
         current_uv = 750.0
 
         while True:
             _check_audio_test_abort(self)
+
+            if getattr(self, "last_operator_response", None) == "CLOSE":
+                apx.AudibleSignalMonitor.Enabled = False
+                apx.BenchMode.Generator.On = False
+                threshold = current_uv
+                operator = "CLOSE"
+                result = "PASS"
+                break
 
             current_uv -= step_uv
             if current_uv <= 0:
@@ -1902,11 +1996,19 @@ def audible_reduce_until_silent(self, step_uv=60):
             for _ in range(6):   # 6 × 0.1 s = 0.6 s per step
                 _check_audio_test_abort(self)
                 operator = getattr(self, "last_operator_response", None)
-                if operator in ("YES", "NO"):
+                if operator in ("YES", "NO", "CLOSE"):
                     break
                 _wait_audio_test_abortable(self, 0.1)
 
             operator = getattr(self, "last_operator_response", None)
+
+            if operator == "CLOSE":
+                # The popup callback only signals the worker. Mute the APx
+                # monitor here, while this worker owns the APx session.
+                apx.AudibleSignalMonitor.Enabled = False
+                threshold = current_uv
+                result = "FAIL"
+                break
 
             if operator == "YES":
                 self.log_signal.emit("Operator clicked YES ✅", False)
@@ -1915,7 +2017,8 @@ def audible_reduce_until_silent(self, step_uv=60):
                 break
 
             if operator == "NO":
-                self.log_signal.emit("Operator clicked NO ❌", True)
+                if not getattr(self, "_last_operator_popup_closed", False):
+                    self.log_signal.emit("Operator clicked NO ❌", True)
                 threshold = current_uv
                 result = "FAIL"
                 break
@@ -1936,7 +2039,7 @@ def audible_reduce_until_silent(self, step_uv=60):
                 while True:
                     _check_audio_test_abort(self)
                     operator = getattr(self, "last_operator_response", None)
-                    if operator in ("YES", "NO"):
+                    if operator in ("YES", "NO", "CLOSE"):
                         threshold = 0
                         result = "PASS" if operator == "YES" else "FAIL"
                         break
@@ -1953,7 +2056,7 @@ def audible_reduce_until_silent(self, step_uv=60):
         self._last_silent_threshold_uv = threshold
         return {
             "threshold": f"{threshold:.0f} uVrms",
-            "operator":  operator,
+            "operator":  "NO" if operator == "CLOSE" else operator,
             "result":    result
         }
 
@@ -2010,10 +2113,23 @@ def audible_increase_until_audible(self, step_uv=20, max_uv=10000.0):
             True,
             260
         )
-        _wait_audio_test_abortable(self, 1.2)
+        for _ in range(12):
+            _check_audio_test_abort(self)
+            if getattr(self, "last_operator_response", None) == "CLOSE":
+                break
+            _wait_audio_test_abortable(self, 0.1)
 
         while True:
             _check_audio_test_abort(self)
+
+            if getattr(self, "last_operator_response", None) == "CLOSE":
+                apx.AudibleSignalMonitor.Enabled = False
+                apx.BenchMode.Generator.On = False
+                threshold = current_uv
+                operator = "CLOSE"
+                in_range = RANGE_MIN_UV <= threshold <= RANGE_MAX_UV
+                result = "PASS" if in_range else "FAIL"
+                break
 
             current_uv += step_uv
             if current_uv > max_uv:
@@ -2041,11 +2157,18 @@ def audible_increase_until_audible(self, step_uv=20, max_uv=10000.0):
             for _ in range(6):
                 _check_audio_test_abort(self)
                 operator = getattr(self, "last_operator_response", None)
-                if operator in ("YES", "NO"):
+                if operator in ("YES", "NO", "CLOSE"):
                     break
                 _wait_audio_test_abortable(self, 0.1)
 
             operator = getattr(self, "last_operator_response", None)
+
+            if operator == "CLOSE":
+                apx.AudibleSignalMonitor.Enabled = False
+                threshold = current_uv
+                in_range = RANGE_MIN_UV <= threshold <= RANGE_MAX_UV
+                result = "FAIL"
+                break
 
             if operator == "YES":
                 threshold = current_uv
@@ -2067,7 +2190,8 @@ def audible_increase_until_audible(self, step_uv=20, max_uv=10000.0):
                 break
 
             if operator == "NO":
-                self.log_signal.emit("Operator clicked NO ❌", True)
+                if not getattr(self, "_last_operator_popup_closed", False):
+                    self.log_signal.emit("Operator clicked NO ❌", True)
                 threshold = current_uv
                 result = "FAIL"
                 break
@@ -2087,7 +2211,7 @@ def audible_increase_until_audible(self, step_uv=20, max_uv=10000.0):
                 while True:
                     _check_audio_test_abort(self)
                     operator = getattr(self, "last_operator_response", None)
-                    if operator in ("YES", "NO"):
+                    if operator in ("YES", "NO", "CLOSE"):
                         threshold = max_uv
                         if operator == "YES":
                             in_range = RANGE_MIN_UV <= threshold <= RANGE_MAX_UV
@@ -2104,9 +2228,11 @@ def audible_increase_until_audible(self, step_uv=20, max_uv=10000.0):
                                     f"(Range: {RANGE_MIN_UV:.0f}–{RANGE_MAX_UV:.0f} µVrms)  FAIL ❌",
                                     True
                                 )
-                        else:
+                        elif operator == "NO":
                             result = "FAIL"
                             self.log_signal.emit("Operator clicked NO ❌", True)
+                        else:  # popup title-bar close is recorded as NO
+                            result = "FAIL"
                         break
                     _wait_audio_test_abortable(self, 0.1)
                 break
@@ -2120,7 +2246,7 @@ def audible_increase_until_audible(self, step_uv=20, max_uv=10000.0):
 
         return {
             "threshold": f"{threshold:.0f} uVrms",
-            "operator":  operator,
+            "operator":  "NO" if operator == "CLOSE" else operator,
             "result":    result
         }
 
@@ -2515,17 +2641,24 @@ def audible_tone_check(self):
                 f"</span>"
             )
 
-            time.sleep(1.2)
-
-            operator = getattr(self, "last_operator_response", None)
+            for _ in range(12):
+                time.sleep(0.1)
+                operator = getattr(self, "last_operator_response", None)
+                if operator == "CLOSE":
+                    apx.AudibleSignalMonitor.Enabled = False
+                    break
+                if operator in ("YES", "NO"):
+                    break
             if operator == "YES":
                 detected_gain = gain_name
                 break
             elif operator == "NO":
                 break
+            elif operator == "CLOSE":
+                break
 
         # ── Phase 2: hold at x10 — wait indefinitely for YES or NO ───────
-        if operator not in ("YES", "NO"):
+        if operator not in ("YES", "NO", "CLOSE"):
             apx.AudibleSignalMonitor.Gain = AudibleMonitorGain.x10
 
             if hasattr(self, "update_popup_signal"):
@@ -2542,7 +2675,7 @@ def audible_tone_check(self):
 
             while True:
                 operator = getattr(self, "last_operator_response", None)
-                if operator in ("YES", "NO"):
+                if operator in ("YES", "NO", "CLOSE"):
                     if operator == "YES":
                         detected_gain = "x10"
                     break
@@ -2556,15 +2689,17 @@ def audible_tone_check(self):
         if detected_gain:
             self.log_signal.emit(f"Tone audible at gain {detected_gain} ", False)
             result = "PASS"
-        else:
+        elif not getattr(self, "_last_operator_popup_closed", False):
             self.log_signal.emit("Operator confirmed: tone not audible at x10 ❌", True)
+            result = "FAIL"
+        else:
             result = "FAIL"
 
         if hasattr(self, "register_test_result"):
             self.register_test_result(result)
 
         return {
-            "operator": operator,
+            "operator": "NO" if operator == "CLOSE" else operator,
             "result":   result,
             "gain":     detected_gain
         }
@@ -2752,7 +2887,7 @@ def audible_monitor_check(self):
             self.register_test_result(result)
 
         return {
-            "operator": operator,
+            "operator": "NO" if operator == "CLOSE" else operator,
             "result": result
         }
 

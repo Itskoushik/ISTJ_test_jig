@@ -66,9 +66,8 @@ class RelayResetRecoveryRetryTests(unittest.TestCase):
             self.assertIsNone(cls._cached_port)
             self.assertIsNone(cls._default_state_conn)
             cls._default_state_conn = fresh
-            # ALREADY_SYNCED must recover its port cache from validated
-            # discovery metadata while retaining this freshly opened handle.
-            if status != "ALREADY_SYNCED":
+            # A confirmed SYNC must retain its freshly opened validated handle.
+            if status != "SYNC_CONFIRMED":
                 cls._cached_port = new_port
             self._publish(fresh)
             return {"status": status, "port": new_port, "error": ""}
@@ -113,7 +112,7 @@ class RelayResetRecoveryRetryTests(unittest.TestCase):
 
     def test_already_synced_is_accepted_without_an_extra_device_info_exchange(self):
         result, old, fresh, progress, writes, discover, cached_port, device_info = self._run_until_retry(
-            "COM12", status="ALREADY_SYNCED",
+            "COM12", status="SYNC_CONFIRMED",
         )
         self.assertTrue(result)
         self.assertEqual(cached_port, "COM12")
@@ -128,7 +127,7 @@ class RelayResetRecoveryRetryTests(unittest.TestCase):
 
     def test_junction_box_reset_uses_same_already_synced_recovery_and_restarts_first_relay(self):
         result, old, fresh, progress, writes, discover, cached_port, device_info = self._run_until_retry(
-            "COM13", status="ALREADY_SYNCED", reset_method="set_default_states_jb",
+            "COM13", status="SYNC_CONFIRMED", reset_method="set_default_states_jb",
         )
         self.assertTrue(result)
         starts = [i for i, item in enumerate(progress) if item[0] == "start"]
@@ -162,16 +161,16 @@ class RelayResetRecoveryRetryTests(unittest.TestCase):
         self.assertEqual(cls._cached_port, None)
         self.assertEqual(cls._default_state_conn, None)
 
-    def test_already_synced_without_open_connection_is_a_real_recovery_failure(self):
+    def test_sync_confirmed_without_open_connection_is_a_real_recovery_failure(self):
         cls = STM32RelayController
         stale = _Serial("COM13")
         self._publish(stale)
         cls._cached_port = "COM14"
         with patch.object(cls, "prepare_and_sync", return_value={
-            "status": "ALREADY_SYNCED", "port": "COM14", "error": ""
+            "status": "SYNC_CONFIRMED", "port": "COM14", "error": ""
         }) as prepare, patch.object(cls, "get_device_info") as device_info:
             self.assertFalse(cls._rediscover_for_default_reset_retry())
-        self.assertIn("ALREADY_SYNCED", cls._last_default_state_error)
+        self.assertIn("SYNC_CONFIRMED", cls._last_default_state_error)
         self.assertTrue(stale.closed)
         prepare.assert_called_once()
         device_info.assert_not_called()
@@ -193,7 +192,7 @@ class RelayResetRecoveryRetryTests(unittest.TestCase):
         def rediscover(**kwargs):
             cls._default_state_conn, cls._cached_port = fresh, "COM14"
             self._publish(fresh)
-            return {"status": "ALREADY_SYNCED", "port": "COM14", "error": ""}
+            return {"status": "SYNC_CONFIRMED", "port": "COM14", "error": ""}
         with patch.object(cls, "_send_on_open_conn", side_effect=invalid_ack), \
              patch.object(cls, "_prompt_relay_reset_retry_or_abort", side_effect=["retry", "abort"]), \
              patch.object(cls, "prepare_and_sync", side_effect=rediscover), \

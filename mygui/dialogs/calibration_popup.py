@@ -114,6 +114,17 @@ class CalibrationPopup(QDialog):
         # Recenter after Qt creates the native window frame. This keeps the
         # visible frame centered for both show() and exec_() paths.
         self._center_on_available_screen()
+
+    def closeEvent(self, event):
+        # Closing the title bar is an acknowledgement for this setup prompt,
+        # just like clicking "I Acknowledge". This lets both test screens
+        # continue through their existing Accepted-result path.
+        if event.spontaneous():
+            logger = getattr(self.parent(), "log_signal", None)
+            if logger is not None:
+                logger.emit("Operator clicked Close", True)
+        event.accept()
+        self.done(QDialog.Accepted)
         
     def keyPressEvent(self, event):
         key = event.key()

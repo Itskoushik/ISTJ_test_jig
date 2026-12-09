@@ -1,6 +1,7 @@
 import time
 import logging
 from typing import Optional
+from core.terminal_logging import safe_print as print
  
 logger = logging.getLogger(__name__)
  

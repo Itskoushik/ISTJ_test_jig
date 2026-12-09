@@ -1,4 +1,4 @@
-"""Mock-only coverage for DMM *CLS connection validation paths."""
+"""Mock-only coverage for safe DMM discovery and validation paths."""
 
 import unittest
 from unittest.mock import MagicMock, call, patch
@@ -46,7 +46,7 @@ class DmmConnectionValidationTests(unittest.TestCase):
         candidate.write.assert_not_called()
         self.assertEqual(candidate.query.call_args_list, [call("*IDN?"), call("*IDN?")])
 
-    def test_connection_screen_clears_dm3068_candidate_before_initial_idn(self):
+    def test_connection_screen_identifies_dm3068_without_clearing_status(self):
         manager = MagicMock()
         manager.list_resources.return_value = (
             "USB0::0x1AB1::0x0C94::SERIAL::INSTR",
@@ -59,26 +59,26 @@ class DmmConnectionValidationTests(unittest.TestCase):
             found = scan_all_instruments(lambda *_args: None)
 
         self.assertIs(found["dmm"], candidate)
-        self.assertEqual(candidate.mock_calls[:2], [
-            call.write("*CLS"), call.query("*IDN?"),
-        ])
+        candidate.write.assert_not_called()
+        candidate.query.assert_called_once_with("*IDN?")
 
-    def test_connection_screen_rejects_candidate_when_cls_fails(self):
+    def test_connection_screen_accepts_dmm_when_clear_status_would_fail(self):
         manager = MagicMock()
         resource = "USB0::0x1AB1::0x0C94::SERIAL::INSTR"
         manager.list_resources.return_value = (resource,)
         candidate = MagicMock()
         candidate.write.side_effect = OSError("VI_ERROR_IO during *CLS")
+        candidate.query.return_value = "RIGOL TECHNOLOGIES,DM3068,SERIAL,1.0"
         manager.open_resource.return_value = candidate
         logs = []
 
         with patch("devices.visa_auto_detector.pyvisa.ResourceManager", return_value=manager):
             found = scan_all_instruments(lambda *args: logs.append(args))
 
-        self.assertIsNone(found["dmm"])
-        candidate.query.assert_not_called()
-        candidate.close.assert_called_once_with()
-        self.assertTrue(any("*CLS failed" in args[0] for args in logs))
+        self.assertIs(found["dmm"], candidate)
+        candidate.write.assert_not_called()
+        candidate.query.assert_called_once_with("*IDN?")
+        self.assertFalse(any("*CLS failed" in args[0] for args in logs))
 
     def test_connection_scan_never_opens_psu_resources(self):
         manager = MagicMock()

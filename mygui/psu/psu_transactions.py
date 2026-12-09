@@ -112,6 +112,132 @@ def run_psu_transaction(owner, fallback_lock, fallback_handle, operation, *, on_
         recovery_lock.release()
 
 
+def validate_or_recover_psu_session(owner, fallback_lock, fallback_handle=None, *,
+                                    resource_manager=None, diagnostic=print):
+    """Validate the shared PSU handle, then safely try a replacement on I/O loss.
+
+    A failed handle is never unpublished or closed here. A candidate must pass
+    DP832 identity validation before it replaces the owner's current handle;
+    the prior handle is retained on ``owner.previous_psu_inst`` for recovery
+    and diagnosis. The owner remains unchanged if targeted recovery fails.
+    """
+    lock = getattr(owner, "psu_lock", None) if owner is not None else fallback_lock
+    if lock is None:
+        raise RuntimeError("The shared PSU I/O lock is unavailable")
+    if owner is not None and fallback_lock is not None and fallback_lock is not lock:
+        raise RuntimeError("Caller PSU lock does not match the authoritative owner lock")
+
+    recovery_lock = get_psu_recovery_lock(owner, lock)
+    with recovery_lock:
+        with lock:
+            handle = getattr(owner, "psu_inst", None) if owner is not None else fallback_handle
+            if handle is None:
+                raise RuntimeError("The authoritative PSU session is unavailable")
+            if callable(resource_manager):
+                manager = resource_manager()
+            else:
+                manager = resource_manager
+            if manager is None and owner is not None:
+                managers = getattr(owner, "resource_managers", {})
+                manager = managers.get("psu") if isinstance(managers, dict) else None
+
+            def query_identity(inst):
+                identity = str(inst.query("*IDN?")).strip()
+                upper = identity.upper()
+                if "RIGOL" not in upper or "DP8" not in upper:
+                    raise RuntimeError(f"PSU identity is not a Rigol DP8: {identity!r}")
+                return identity
+
+            try:
+                identity = query_identity(handle)
+                return handle
+            except Exception as original_error:
+                detail = f"{type(original_error).__name__}: {original_error}"
+                markers = ("visaioerror", "vi_error", "visa i/o", "usb", "resource not found",
+                           "timeout", "timed out", "device disconnected", "connection lost")
+                if not any(marker in detail.lower() for marker in markers):
+                    raise
+                if manager is None:
+                    raise RuntimeError(
+                        f"PSU session query failed and no registered VISA manager is available: {detail}"
+                    ) from original_error
+
+                resource = (
+                    getattr(owner, "psu_connection", None) if owner is not None
+                    else getattr(handle, "resource_name", None)
+                ) or getattr(handle, "resource_name", None)
+                expected_identity = getattr(owner, "psu_identity", None) if owner is not None else None
+                diagnostic(
+                    f"[PSU STARTUP RECOVERY] Existing handle={id(handle)} "
+                    f"resource={resource!r} returned a transport error; "
+                    "trying a validated DP832 session while retaining the existing handle."
+                )
+
+                candidate = None
+                candidate_manager = manager
+                try:
+                    from psu.psu_helpers import open_fresh_dp832_session
+                    candidate, candidate_resource, candidate_identity = open_fresh_dp832_session(
+                        candidate_manager, lock, preferred_resource=resource,
+                        expected_identity=expected_identity, lock_held=True,
+                        targeted_discovery=True,
+                    )
+                except Exception as first_error:
+                    try:
+                        from devices import power_supply
+                        candidate_manager = power_supply.recover_resource_manager()
+                        if candidate_manager is manager:
+                            raise first_error
+                        candidate, candidate_resource, candidate_identity = open_fresh_dp832_session(
+                            candidate_manager, lock, preferred_resource=resource,
+                            expected_identity=expected_identity, lock_held=True,
+                            targeted_discovery=True,
+                        )
+                    except Exception as second_error:
+                        # The original object is kept published. One final
+                        # identity probe catches a transient bus reset that
+                        # recovered while VISA was enumerating candidates.
+                        try:
+                            identity = query_identity(handle)
+                            diagnostic(
+                                f"[PSU STARTUP RECOVERY] Existing handle={id(handle)} "
+                                "responded on the final retry; retaining it."
+                            )
+                            return handle
+                        except Exception as final_error:
+                            raise RuntimeError(
+                                "PSU startup recovery failed; existing handle was retained. "
+                                f"Original query: {detail}; targeted recovery: "
+                                f"{type(first_error).__name__}: {first_error}; fresh manager: "
+                                f"{type(second_error).__name__}: {second_error}; final retry: "
+                                f"{type(final_error).__name__}: {final_error}"
+                            ) from second_error
+
+                if owner is not None:
+                    owner.previous_psu_inst = handle
+                    publish = getattr(owner, "publish_psu_session", None)
+                    if callable(publish):
+                        publish(
+                            candidate,
+                            "Startup recovery published identity-validated PSU session",
+                            resource_name=candidate_resource,
+                            identity=candidate_identity,
+                            resource_manager=candidate_manager,
+                        )
+                    else:
+                        owner.psu_inst = candidate
+                        owner.psu_connection = candidate_resource
+                        owner.psu_identity = candidate_identity
+                        managers = getattr(owner, "resource_managers", None)
+                        if isinstance(managers, dict):
+                            managers["psu"] = candidate_manager
+                diagnostic(
+                    f"[PSU STARTUP RECOVERY] Validated replacement handle={id(candidate)} "
+                    f"resource={candidate_resource!r}; previous handle={id(handle)} retained."
+                )
+                return candidate
+
+
 def run_screen_psu_command(screen, command: str, *, retries: int = 3,
                            critical: bool = True) -> str:
     """Execute one SCPI command and synchronously resume it after PSU recovery.
@@ -294,7 +420,8 @@ def run_screen_psu_command(screen, command: str, *, retries: int = 3,
 
 
 def abort_shutdown_ch1_ch2(owner, fallback_lock=None, fallback_handle=None, *,
-                            verify_output=True, on_session=None, diagnostic=print):
+                            verify_output=True, on_session=None, diagnostic=print,
+                            disable_ocp=False):
     """Best-effort independent PSU recovery followed by verified CH1/CH2 OFF.
 
     Lock order is the PSU recovery gate, then the owner's shared PSU I/O lock.
@@ -355,6 +482,11 @@ def abort_shutdown_ch1_ch2(owner, fallback_lock=None, fallback_handle=None, *,
                                 f"{'verified' if verified else 'command sent' if successful else 'NOT verified'}"
                                 + (f" ({query}={raw!r})" if verify_output else " (readback policy: command only)")
                             )
+                            if disable_ocp and successful:
+                                command = f"SOUR{channel}:CURR:PROT:STAT OFF"
+                                diagnostic(f"[PSU CLEANUP] write {command}")
+                                handle.write(command)
+                                diagnostic(f"[PSU CLEANUP] CH{channel} OCP disabled")
                             # A valid query showing ON is an output-state
                             # failure, not evidence that replacing VISA will help.
                             # Continue to CH2 so both approved OFF requests run.
@@ -481,3 +613,30 @@ def abort_shutdown_ch1_ch2(owner, fallback_lock=None, fallback_handle=None, *,
                     f"generation={getattr(owner, 'psu_session_generation', None)} "
                     f"resource={new_resource!r} old_handle={old_id} new_handle={id(candidate)}"
                 )
+
+
+def disable_all_psu_channel_ocp(owner, fallback_lock=None, fallback_handle=None, *,
+                                on_session=None, diagnostic=print):
+    """Disable and verify over-current protection on CH1, CH2 and CH3."""
+    def disable_and_verify(inst):
+        failures = []
+        for channel in (1, 2, 3):
+            command = f"SOUR{channel}:CURR:PROT:STAT OFF"
+            query = f"SOUR{channel}:CURR:PROT:STAT?"
+            try:
+                diagnostic(f"[PSU OCP CLEANUP] write {command}")
+                inst.write(command)
+                state = str(inst.query(query)).strip().upper()
+                if state not in ("0", "OFF"):
+                    raise RuntimeError(f"{query} returned {state!r}")
+                diagnostic(f"[PSU OCP CLEANUP] CH{channel} protection disabled and verified")
+            except Exception as exc:
+                failures.append(f"CH{channel}: {type(exc).__name__}: {exc}")
+                diagnostic(f"[PSU OCP CLEANUP] CH{channel} protection disable failed: {exc}")
+        if failures:
+            raise RuntimeError("; ".join(failures))
+
+    return run_psu_transaction(
+        owner, fallback_lock, fallback_handle, disable_and_verify,
+        on_session=on_session,
+    )

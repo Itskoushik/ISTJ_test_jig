@@ -119,6 +119,8 @@ def _check_current(inst_or_owner, channel, min_val=None, max_val=None, *,
             raise RuntimeError("A shared PSU transaction context is required")
 
         observation = f"CH{channel} Current = {current:.2f} A"
+        if min_val is not None and max_val is not None:
+            observation += f" [{min_val:.2f}–{max_val:.2f} A]"
 
         if min_val is None or max_val is None or min_val <= current <= max_val:
             return {

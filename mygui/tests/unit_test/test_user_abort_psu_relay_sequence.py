@@ -319,13 +319,12 @@ class UserAbortSequenceTests(unittest.TestCase):
             ])
             expected_queries = [unittest.mock.call("*IDN?"), unittest.mock.call("OUTP? CH3")]
         else:
-            # Application exit sends best-effort OFF writes without mandatory
-            # readbacks and leaves native VISA session release to process
-            # teardown; only explicit Disconnect closes its PSU session.
+            # Application exit sends channel-specific OFF writes without
+            # output readbacks and leaves native VISA release to process teardown.
             self.assertFalse(worker.verified_off)
             self.assertEqual(screen._handle.write.call_args_list, [
-                unittest.mock.call("OUTP CH1,OFF"), unittest.mock.call("OUTP CH2,OFF"),
-                unittest.mock.call("OUTP CH3,OFF"),
+                unittest.mock.call(":OUTP CH1,OFF"), unittest.mock.call(":OUTP CH2,OFF"),
+                unittest.mock.call(":OUTP CH3,OFF"),
             ])
             expected_queries = []
         self.assertEqual(screen._handle.query.call_args_list, expected_queries)
@@ -393,7 +392,8 @@ class UserAbortSequenceTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     [item.args[0] for item in screen._handle.write.call_args_list],
-                    [":OUTP CH1,OFF", ":OUTP CH2,OFF"],
+                    [":OUTP CH1,OFF", "SOUR1:CURR:PROT:STAT OFF",
+                     ":OUTP CH2,OFF", "SOUR2:CURR:PROT:STAT OFF"],
                 )
                 self.assertEqual(screen._handle.query.call_args_list, [
                     unittest.mock.call(":OUTP? CH1"), unittest.mock.call(":OUTP? CH2"),

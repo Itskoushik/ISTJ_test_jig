@@ -8,7 +8,7 @@ from openpyxl.chart import PieChart, BarChart, LineChart, Reference
 from openpyxl.chart.label import DataLabelList
 
 root = Path.cwd()
-report_dir = root / '_fresh_pytest_reports'
+report_dir = Path(os.environ.get('ISTJ_REPORT_DIR', root / '_fresh_pytest_reports')).expanduser().resolve()
 available_runs = sorted(report_dir.glob('ISTJ_Unit_Test_Report_*.junit.xml'))
 base = os.environ.get('ISTJ_REPORT_BASE')
 if not base:
@@ -62,7 +62,11 @@ for i, tc in enumerate(cases, 1):
 
 # Parse pytest summary to retain the reported subtest total and test duration.
 import re
-summary = re.search(r'(?m)^\s*(?:=+\s*)?(.*?)\s+in\s+([0-9.]+)s(?:\s*=+)?\s*$', run_output)
+summary = re.search(
+    r'(?m)^\s*(?:=+\s*)?(.*?)\s+in\s+([0-9.]+)s'
+    r'(?:\s*\([^)]*\))?(?:\s*=+)?\s*$',
+    run_output,
+)
 summary_text = summary.group(1).strip() if summary else ''
 suite_duration = float(summary.group(2)) if summary else float(root_xml.attrib.get('time',0) or 0)
 sub_match = re.search(r'(\d+)\s+subtests?\s+passed', summary_text)

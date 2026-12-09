@@ -28,18 +28,6 @@ def open_fresh_dp832_session(rm, psu_lock, preferred_resource=None,
         raise RuntimeError("A validated ResourceManager and shared PSU lock are required")
 
     def _open():
-        if targeted_discovery:
-            resources = tuple(rm.list_resources(
-                "USB?*::0x1AB1::0x0E11::*::INSTR"
-            ))
-        else:
-            resources = tuple(rm.list_resources())
-        filtered = tuple(
-            resource for resource in resources
-            if not resource.startswith("ASRL")
-            and any(vid in resource for vid in _PSU_VID_KEYWORDS)
-            and any(pid in resource for pid in _PSU_PID_KEYWORDS)
-        )
         errors = []
         expected_serial = None
         if expected_identity:
@@ -75,12 +63,41 @@ def open_fresh_dp832_session(rm, psu_lock, preferred_resource=None,
                     except Exception:
                         pass
 
-        # A known address is tried first. A DP832 at that address is accepted
-        # only if its serial matches the registered identity, when available.
-        if preferred_resource and preferred_resource in resources:
+        # Try the last known exact resource before VISA enumeration. Enumeration
+        # can temporarily omit an attached instrument during USB re-enumeration;
+        # requiring it first prevents a direct, identity-checked reopen.
+        if preferred_resource:
             preferred = identify(preferred_resource)
             if preferred is not None:
+                print(
+                    f"[PSU RECOVERY DIAGNOSTIC] direct_open=PASS resource={preferred_resource!r} "
+                    f"manager_id={id(rm)} identity={preferred[2]!r}", flush=True,
+                )
                 return preferred
+
+        expression = "USB?*::0x1AB1::0x0E11::*::INSTR" if targeted_discovery else None
+        try:
+            resources = tuple(rm.list_resources(expression) if expression else rm.list_resources())
+        except Exception as exc:
+            raise RuntimeError(
+                "PSU VISA enumeration failed after direct-address attempt; "
+                f"manager_id={id(rm)} preferred_resource={preferred_resource!r} "
+                f"expression={expression!r} error={type(exc).__name__}: {exc}; "
+                f"direct_open_errors={'; '.join(errors) or 'none'}"
+            ) from exc
+        filtered = tuple(
+            resource for resource in resources
+            if not resource.startswith("ASRL")
+            and any(vid in resource for vid in _PSU_VID_KEYWORDS)
+            and any(pid in resource for pid in _PSU_PID_KEYWORDS)
+        )
+        print(
+            f"[PSU RECOVERY DIAGNOSTIC] direct_open=FAILED manager_id={id(rm)} "
+            f"preferred_resource={preferred_resource!r} expression={expression!r} "
+            f"visible_resources={resources!r} filtered_psu_candidates={filtered!r} "
+            f"direct_open_errors={'; '.join(errors) or 'none'}",
+            flush=True,
+        )
 
         remaining = tuple(
             resource for resource in filtered if resource != preferred_resource

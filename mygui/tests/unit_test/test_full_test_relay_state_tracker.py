@@ -84,7 +84,7 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
         for name in ("set_s31_8ohm", "set_j13_on", "set_s31_600ohm", "set_j13_off"):
             RelayStateTracker.record(name, getattr(STM32RelayController, name))
         events = []
-        with patch.object(STM32RelayController, "wait_until_ready", side_effect=lambda **kw: events.append("ready") or "ALREADY_SYNCED"), \
+        with patch.object(STM32RelayController, "wait_until_ready", side_effect=lambda **kw: events.append("ready") or "SYNC_CONFIRMED"), \
              patch.object(STM32RelayController, "send_with_retry", side_effect=lambda fn: events.append(fn.__name__) or True):
             self.assertTrue(RelayStateTracker.restore_all(delay=0))
         self.assertEqual(events, ["ready", "set_s31_600ohm", "set_j13_off"])
@@ -180,7 +180,15 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
         class PSU:
             ch3_states = iter(("0", "1"))
             def write(self, command):
-                if command == ":OUTP CH3,ON":
+                if command == "SOUR3:CURR:PROT 1.2":
+                    events.append("CH3_OCP_LIMIT")
+                elif command == "SOUR3:CURR:PROT:STAT ON":
+                    events.append("CH3_OCP_ON")
+                elif command == "SOUR1:CURR:PROT 2.8":
+                    events.append("CH1_OCP_LIMIT")
+                elif command == "SOUR1:CURR:PROT:STAT ON":
+                    events.append("CH1_OCP_ON")
+                elif command == ":OUTP CH3,ON":
                     events.append("CH3_ON")
                 elif command == ":OUTP CH1,ON":
                     events.append("CH1_ON")
@@ -213,15 +221,13 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
         try:
             with patch.object(
                 STM32RelayController, "sync",
-                side_effect=lambda: events.append("ISTJ_SYNC") or False,
-            ), patch.object(
-                STM32RelayController, "_last_sync_rx_empty", True,
+                side_effect=lambda: events.append("ISTJ_SYNC") or True,
             ), patch.object(
                 FullTestScreen, "_restore_relays_after_confirmed_sync",
-                side_effect=lambda _self, status: events.append("RESTORE_PREVIOUS_RELAYS") or status == "ALREADY_SYNCED",
+                side_effect=lambda _self, status: events.append("RESTORE_PREVIOUS_RELAYS") or status == "SYNC_CONFIRMED",
             ):
                 readiness = FullTestScreen._enable_ch3_and_sync_istj(screen)
-                self.assertEqual(readiness, "ALREADY_SYNCED")
+                self.assertEqual(readiness, "SYNC_CONFIRMED")
                 self.assertTrue(
                     FullTestScreen._restore_relays_after_confirmed_sync(screen, readiness)
                 )
@@ -236,8 +242,32 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
             STM32RelayController._active_screen = previous_screen
 
         self.assertEqual(events, [
-            "CH3_STATE_0", "CH3_ON", "CH3_STATE_1", "ISTJ_SYNC", "RESTORE_PREVIOUS_RELAYS",
-            "CURRENT_RELAY_ACK", "CH1_ON", "CH1_VERIFY",
+            "CH3_STATE_0", "CH3_OCP_LIMIT", "CH3_OCP_ON", "CH3_ON", "CH3_STATE_1",
+            "ISTJ_SYNC", "RESTORE_PREVIOUS_RELAYS", "CURRENT_RELAY_ACK",
+            "CH1_OCP_LIMIT", "CH1_OCP_ON", "CH1_ON", "CH1_VERIFY",
+        ])
+
+    def test_relay_recovery_rearms_ch3_ocp_when_output_is_already_on(self):
+        events = []
+
+        class PSU:
+            def write(self, command):
+                events.append(command)
+
+            def query(self, command):
+                events.append(command)
+                return "ON"
+
+        screen = SimpleNamespace(
+            abort_event=threading.Event(),
+            _psu_transaction=lambda operation: operation(PSU()),
+            log_signal=SimpleNamespace(emit=lambda *_args: None),
+        )
+        screen._sync_istj_once = lambda: events.append("ISTJ_SYNC") or "SYNC_CONFIRMED"
+
+        self.assertEqual(FullTestScreen._enable_ch3_and_sync_istj(screen), "SYNC_CONFIRMED")
+        self.assertEqual(events, [
+            ":OUTP? CH3", "SOUR3:CURR:PROT 1.2", "SOUR3:CURR:PROT:STAT ON", "ISTJ_SYNC",
         ])
 
     def test_failed_sync_prevents_saved_relay_restore(self):
@@ -270,7 +300,7 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
         self.assertNotIn("OUTP CH1,ON", events)
         restore.assert_not_called()
 
-    def test_valid_psu_ch3_on_and_empty_sync_retries_only_interrupted_relay(self):
+    def test_valid_psu_ch3_on_and_failed_sync_does_not_retry_relay(self):
         events = []
 
         class PSU:
@@ -298,7 +328,8 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
             STM32RelayController, "sync",
             side_effect=lambda: events.append("ISTJ_SYNC") or False,
         ), patch.object(
-            STM32RelayController, "_last_sync_rx_empty", True,
+            FullTestScreen, "_recover_istj_sync_before_popup",
+            return_value="CONTROLLER_UNAVAILABLE",
         ), patch.object(
             FullTestScreen, "_restore_relays_after_confirmed_sync",
         ) as restore, patch.object(
@@ -306,7 +337,7 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
         ) as reconnect:
             choice = FullTestScreen._recover_relay_failure(screen, "set_s35_on")
 
-        self.assertEqual(choice, "retry")
+        self.assertEqual(choice, "prompt")
         self.assertTrue(screen._psu_ready_event.is_set())
         self.assertFalse(screen._reconnect_in_progress)
         self.assertEqual(events, [
@@ -329,7 +360,7 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
         with patch("core.stm32_commands.serial.tools.list_ports.comports", return_value=[port]):
             self.assertEqual(STM32RelayController._get_stm32_ports(), [port])
 
-    def test_retry_recovery_writes_one_sync_frame_and_publishes_empty_reply_session(self):
+    def test_retry_recovery_accepts_sync_response_before_publishing_ready_session(self):
         controller = STM32RelayController
         old_registry = controller._session_registry
         registry = InstrumentRegistry()
@@ -362,15 +393,18 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
              patch.object(controller, "_cached_port", None), \
              patch.object(controller, "_get_stm32_ports", return_value=[SimpleNamespace(device="COM31")]), \
              patch("core.stm32_commands.serial.Serial", side_effect=make_serial), \
-             patch.object(controller, "_read_exact_frame", return_value=b"") as read_frame, \
+             patch.object(controller, "_read_exact_frame", return_value=
+                 bytes((0x02, 0x35, 0x02, 0xFF, 0x01, 0xF3, 0x03, 0x0D))) as read_frame, \
              patch("core.stm32_commands.time.sleep"):
                 result = controller.recover_and_sync_once(
                     screen=None, abort_event=abort_event,
                 )
-                self.assertEqual(result, "ALREADY_SYNCED")
-                expected_frame = bytes((0x02, 0x35, 0x02, 0xFF, 0x00, 0x98, 0x03, 0x0D))
+                self.assertEqual(result, "SYNC_CONFIRMED")
+                expected_frames = [
+                    bytes((0x02, 0x35, 0x02, 0xFF, 0x00, 0x98, 0x03, 0x0D)),
+                ]
                 self.assertEqual(len(opened), 1)
-                self.assertEqual(opened[0].writes, [expected_frame])
+                self.assertEqual(opened[0].writes, expected_frames)
                 read_frame.assert_called_once_with(opened[0], 8)
                 session = registry.get("istj")
                 self.assertTrue(session.connected)
@@ -434,7 +468,7 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
         )
         screen._sync_istj_once = lambda recover_connection=False: (
             sync_calls.append(recover_connection) or
-            ("CONTROLLER_UNAVAILABLE" if len(sync_calls) == 1 else "ALREADY_SYNCED")
+            ("CONTROLLER_UNAVAILABLE" if len(sync_calls) == 1 else "SYNC_CONFIRMED")
         )
         with patch.object(
             FullTestScreen, "_start_psu_reconnect_once",
@@ -613,16 +647,20 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
                  patch.object(controller, "_last_sync_rx_empty", False), \
                  patch.object(controller, "_get_stm32_ports", side_effect=[[], [SimpleNamespace(device="COM31")]]), \
                  patch("core.stm32_commands.serial.Serial", side_effect=make_serial), \
-                 patch.object(controller, "_read_exact_frame", return_value=b"") as read_frame, \
+                 patch.object(controller, "_read_exact_frame", side_effect=[
+                     bytes((0x02, 0x35, 0x02, 0xFF, 0x01, 0xF3, 0x03, 0x0D)),
+                 ]) as read_frame, \
                  patch("core.stm32_commands.time.sleep"):
                 result = controller.send_with_retry(interrupted_relay)
                 self.assertTrue(result)
                 self.assertFalse(screen.abort_event.is_set())
                 self.assertFalse(screen._psu_ready_event.is_set())
                 self.assertEqual(len(opened), 1)
-                expected_sync = bytes((0x02, 0x35, 0x02, 0xFF, 0x00, 0x98, 0x03, 0x0D))
-                self.assertEqual(opened[0].writes, [expected_sync])
-                read_frame.assert_called_once_with(opened[0], 8)
+                expected_frames = [
+                    bytes((0x02, 0x35, 0x02, 0xFF, 0x00, 0x98, 0x03, 0x0D)),
+                ]
+                self.assertEqual(opened[0].writes, expected_frames)
+                self.assertEqual(read_frame.call_count, 1)
                 self.assertIs(registry.get("istj").handle, opened[0])
                 self.assertEqual(command_calls, ["set_s35_on"] * 4)
                 self.assertTrue(screen._relay_ready_event.is_set())
@@ -769,7 +807,7 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
             controller._default_state_conn = old_conn
             controller._cached_port = old_port
 
-    def test_immediately_available_istj_has_no_artificial_readiness_delay(self):
+    def test_immediately_available_istj_valid_sync_ack_has_no_readiness_delay(self):
         controller = STM32RelayController
         old_registry = controller._session_registry
         registry = InstrumentRegistry()
@@ -792,11 +830,13 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
                  patch.object(controller, "ISTJ_READINESS_TIMEOUT", 0.5), \
                  patch.object(controller, "_get_stm32_ports", return_value=[SimpleNamespace(device="COM32")]), \
                  patch("core.stm32_commands.serial.Serial", FakeSerial), \
-                 patch.object(controller, "_read_exact_frame", return_value=b""), \
+                 patch.object(controller, "_read_exact_frame", side_effect=[
+                     bytes((0x02, 0x35, 0x02, 0xFF, 0x01, 0xF3, 0x03, 0x0D)),
+                 ]), \
                  patch("core.stm32_commands.time.sleep") as sleep:
                 self.assertEqual(controller.recover_and_sync_once(
                     abort_event=threading.Event(),
-                ), "ALREADY_SYNCED")
+                ), "SYNC_CONFIRMED")
                 sleep.assert_not_called()
         finally:
             controller.register_session_registry(old_registry)
@@ -852,7 +892,7 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
     def test_automatic_istj_failure_shows_popup_then_retry_uses_same_recovery(self):
         screen = SimpleNamespace(abort_event=threading.Event(), _abort_source=None)
         recovery_calls = []
-        results = iter(("CONTROLLER_UNAVAILABLE", "ALREADY_SYNCED"))
+        results = iter(("CONTROLLER_UNAVAILABLE", "SYNC_CONFIRMED"))
         screen._sync_istj_once = lambda recover_connection=False: (
             recovery_calls.append(recover_connection) or next(results)
         )
@@ -862,7 +902,7 @@ class FullTestRelayStateTrackerTests(unittest.TestCase):
             readiness = FullTestScreen._recover_istj_sync_before_popup(
                 screen, "CONTROLLER_UNAVAILABLE",
             )
-        self.assertEqual(readiness, "ALREADY_SYNCED")
+        self.assertEqual(readiness, "SYNC_CONFIRMED")
         self.assertEqual(recovery_calls, [True, True])
         popup.assert_called_once()
         self.assertFalse(screen.abort_event.is_set())

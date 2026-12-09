@@ -4,12 +4,13 @@ from core.stm32_commands import STM32RelayController
 from core.terminal_logging import safe_print as print
 
 
-def discover_microcontroller(log: Callable[[str, bool], None]) -> bool:
+def discover_microcontroller(log: Callable[[str, bool], None], abort_event=None) -> bool:
     """Discover and synchronize ISTJ using the shared, authoritative resolver."""
     try:
         result = STM32RelayController.prepare_and_sync(
             max_attempts=10,
             delay=1.0,
+            abort_event=abort_event,
             return_metadata=True,
         )
     except Exception as exc:
@@ -27,7 +28,7 @@ def discover_microcontroller(log: Callable[[str, bool], None]) -> bool:
         port = STM32RelayController._cached_port
         detail = getattr(STM32RelayController, "_last_sync_error", "")
 
-    if readiness not in ("SYNC_CONFIRMED", "ALREADY_SYNCED"):
+    if readiness != "SYNC_CONFIRMED":
         log(
             "ISTJ synchronization failed."
             + (f" {detail}" if detail else ""),
@@ -35,12 +36,8 @@ def discover_microcontroller(log: Callable[[str, bool], None]) -> bool:
         )
         return False
 
-    if readiness == "SYNC_CONFIRMED":
-        print(f"SYNC ACK received on {port or 'port unavailable'} — controller confirmed SYNCED ✓")
-        log("ISTJ sync confirmed ✓", False)
-    else:
-        print(f"SYNC returned empty on {port or 'port unavailable'} — controller already synced")
-        log("ISTJ already in sync ✓", False)
+    print(f"SYNC response received on {port or 'port unavailable'} — controller ready ✓")
+    log("ISTJ sync confirmed ✓", False)
 
     _log_mcu_details(log, port, info=None)
     log("ISTJ connected successfully ✓", False)
@@ -52,8 +49,7 @@ def _log_mcu_details(log: Callable, port: str | None, info: dict | None):
     values = {
         "Manufacturer": "Zing Technologies",
         "Model": "ISTJ",
-        # Some units use 71602-01; set this to 7160-01 when using that unit.
-        "Serial No": "71602-01",
+        "Serial No": "71601-01",
         "Firmware": "00.01.01",
         "Port": port or "Not available",
         "Baud Rate": "115200",

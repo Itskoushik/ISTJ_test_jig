@@ -15,7 +15,7 @@ from core.stm32_commands import STM32RelayController
 
 class EquipmentCh3PreservationTests(unittest.TestCase):
     @staticmethod
-    def _run_pre_step(ch3_query):
+    def _run_pre_step(ch3_query, readiness_status="SYNC_CONFIRMED"):
         worker = SelfTestWorker("All Devices", True, ["Microcontroller"], [], monitor=None)
         worker.psu.psu_inst = MagicMock()
         worker.psu.psu_inst.query.side_effect = ch3_query
@@ -35,34 +35,39 @@ class EquipmentCh3PreservationTests(unittest.TestCase):
         ports = [SimpleNamespace(device="COM_MOCK", description="ISTJ USB Serial", vid=0x0483)]
         with patch.object(serial.tools.list_ports, "comports", return_value=ports), \
                 patch("pyvisa.ResourceManager", return_value=MagicMock()), \
-                patch("screens.equipment_self_check_screen.STM32RelayController.send_with_retry",
-                      return_value=True), \
+                patch("screens.equipment_self_check_screen.STM32RelayController.prepare_and_sync",
+                      return_value={"status": readiness_status, "error": "empty SYNC"}) as sync, \
                 patch("screens.equipment_self_check_screen._time.sleep"):
             result = worker._pre_step_ch3_and_sync("Microcontroller")
-        return worker, result
+        return worker, result, sync
 
     def test_prestep_keeps_ch3_on(self):
-        worker, result = self._run_pre_step(["ON"])
+        worker, result, sync = self._run_pre_step(["ON"])
         self.assertTrue(result)
+        self.assertNotIn("resync_on_empty", sync.call_args.kwargs)
         worker.psu.worker_ch3_5v.assert_not_called()
         commands = [call.args[0] for call in worker.psu.psu_send_command.call_args_list]
         self.assertNotIn("OUTP CH3,OFF", commands)
         worker.psu.ensure_channel_off.assert_has_calls([call(1), call(2)])
 
+    def test_prestep_does_not_accept_empty_sync_as_relay_readiness(self):
+        _worker, result, _sync = self._run_pre_step(["ON"], readiness_status="CONTROLLER_UNAVAILABLE")
+        self.assertFalse(result)
+
     def test_prestep_enables_ch3_without_off_when_state_is_off(self):
-        worker, _result = self._run_pre_step(["OFF", "ON"])
+        worker, _result, _sync = self._run_pre_step(["OFF", "ON"])
         worker.psu.worker_ch3_5v.assert_called_once_with()
         commands = [call.args[0] for call in worker.psu.psu_send_command.call_args_list]
         self.assertNotIn("OUTP CH3,OFF", commands)
 
     def test_prestep_query_error_never_sends_ch3_off(self):
-        worker, _result = self._run_pre_step([OSError("query failed"), "ON"])
+        worker, _result, _sync = self._run_pre_step([OSError("query failed"), "ON"])
         worker.psu.worker_ch3_5v.assert_not_called()
         commands = [call.args[0] for call in worker.psu.psu_send_command.call_args_list]
         self.assertNotIn("OUTP CH3,OFF", commands)
 
     def test_prestep_invalid_state_never_sends_ch3_off(self):
-        worker, result = self._run_pre_step(["UNKNOWN", "UNKNOWN", "UNKNOWN"])
+        worker, result, _sync = self._run_pre_step(["UNKNOWN", "UNKNOWN", "UNKNOWN"])
         self.assertFalse(result)
         worker.psu.worker_ch3_5v.assert_not_called()
         self.assertEqual(

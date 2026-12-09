@@ -101,10 +101,10 @@ def next_row(step=1):
 def create_calibration_report(filename: str = None, template_path=None):
     global CURRENT_CALIBRATION_REPORT_PATH
 
-    template_path = Path(template_path or TEMPLATE_PATH_CALIBRATION)
-    if not template_path.exists():
+    source_template = Path(template_path) if template_path is not None else TEMPLATE_PATH_CALIBRATION
+    if not source_template.exists():
         raise FileNotFoundError(
-            f"\n❌ CALIBRATION TEMPLATE NOT FOUND: {template_path}"
+            f"\n❌ CALIBRATION TEMPLATE NOT FOUND: {source_template}"
         )
 
     if filename:
@@ -119,7 +119,7 @@ def create_calibration_report(filename: str = None, template_path=None):
                 break
             num += 1
 
-    shutil.copy(str(template_path), str(new_path))
+    shutil.copy(str(source_template), str(new_path))
     CURRENT_CALIBRATION_REPORT_PATH = str(new_path)
 
     # ✅ Fix header/footer so openpyxl doesn't strip it on first open

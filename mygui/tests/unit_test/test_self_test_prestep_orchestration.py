@@ -120,6 +120,50 @@ class SelfTestPrestepOrchestrationTests(unittest.TestCase):
         self.assertEqual(len(monitor._listeners), 1)
         self.assertTrue(monitor._listeners[0].isRunning())
 
+    def test_idle_psu_reconnect_restores_ch3_only_when_istj_also_went_down(self):
+        for istj_disconnected in (False, True):
+            with self.subTest(istj_disconnected=istj_disconnected):
+                monitor = DeviceMonitor()
+                manager = MagicMock()
+                old = MagicMock()
+                old.resource_name = "USB::MOCK::PSU"
+                monitor.registry.publish("psu", old, resource_manager=manager,
+                                         io_lock=monitor._psu_lock)
+                monitor.registry.mark_disconnected("psu", "USB removed", clear_handle=True)
+                monitor._worker = SimpleNamespace(
+                    psu_inst=None,
+                    device_status={"PSU (Power Supply)": False},
+                    resource_managers={},
+                )
+                monitor._disconnected_devices = {"PSU (Power Supply)"}
+                if istj_disconnected:
+                    monitor._disconnected_devices.add("Microcontroller")
+                candidate = MagicMock()
+                candidate.resource_name = old.resource_name
+                candidate.query.side_effect = [
+                    "RIGOL TECHNOLOGIES,DP832,MOCK,1.0",
+                    "OFF",
+                    "ON",
+                ]
+                manager.open_resource.return_value = candidate
+                monitor._ensure_psu_listener = MagicMock(return_value=True)
+
+                with patch("time.sleep"):
+                    self.assertTrue(monitor._try_reconnect_psu())
+
+                if istj_disconnected:
+                    self.assertEqual(
+                        [call.args[0] for call in candidate.write.call_args_list],
+                        ["SOUR3:VOLT 5.0", "SOUR3:CURR 1.0", ":OUTP CH3,ON"],
+                    )
+                    self.assertEqual(
+                        [call.args[0] for call in candidate.query.call_args_list],
+                        ["*IDN?", ":OUTP? CH3", ":OUTP? CH3"],
+                    )
+                else:
+                    candidate.write.assert_not_called()
+                    candidate.query.assert_called_once_with("*IDN?")
+
     def test_monitor_psu_recovery_replaces_listener_after_successful_stop(self):
         monitor = DeviceMonitor()
         manager = MagicMock()
@@ -502,13 +546,14 @@ class SelfTestPrestepOrchestrationTests(unittest.TestCase):
         )]
         with patch.object(serial.tools.list_ports, "comports", return_value=ports), \
                 patch("pyvisa.ResourceManager", return_value=MagicMock()), \
-                patch("screens.equipment_self_check_screen.STM32RelayController.send_with_retry",
-                      return_value=True) as sync, \
+                patch("screens.equipment_self_check_screen.STM32RelayController.prepare_and_sync",
+                      return_value={"status": "SYNC_CONFIRMED", "error": ""}) as sync, \
                 patch("screens.equipment_self_check_screen._time.sleep"):
             result = worker._pre_step_ch3_and_sync(DEPENDENT)
 
         self.assertFalse(result)
         sync.assert_called_once()
+        self.assertNotIn("resync_on_empty", sync.call_args.kwargs)
         worker.psu.worker_ch3_5v.assert_called_once_with()
         self.assertEqual(worker.psu.ensure_channel_off.call_args_list, [call(1), call(2)])
 
@@ -533,12 +578,13 @@ class SelfTestPrestepOrchestrationTests(unittest.TestCase):
         )]
         with patch.object(serial.tools.list_ports, "comports", return_value=ports), \
                 patch("pyvisa.ResourceManager", return_value=MagicMock()), \
-                patch("screens.equipment_self_check_screen.STM32RelayController.send_with_retry",
-                      return_value=True), \
+                patch("screens.equipment_self_check_screen.STM32RelayController.prepare_and_sync",
+                      return_value={"status": "SYNC_CONFIRMED", "error": ""}) as sync, \
                 patch("screens.equipment_self_check_screen._time.sleep"):
             result = worker._pre_step_ch3_and_sync(DEPENDENT)
 
         self.assertTrue(result)
+        self.assertNotIn("resync_on_empty", sync.call_args.kwargs)
         worker.psu.worker_ch3_5v.assert_not_called()
         commands = [call.args[0] for call in worker.psu.psu_send_command.call_args_list]
         self.assertNotIn("OUTP CH3,OFF", commands)
